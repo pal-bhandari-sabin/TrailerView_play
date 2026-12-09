@@ -28,7 +28,7 @@
         <div class="overlay-controls">
           <label id="pin-control"><input id="pins" type="checkbox" checked disabled> Show keypoints</label>
           <label id="prediction-control" hidden><input id="predictions" type="checkbox" disabled> Show predicted points</label>
-          <label id="latest-control"><input id="latest" type="checkbox" disabled> Skip late frames</label>
+          <label id="latest-control"><input id="latest" type="checkbox" checked disabled> Skip late frames</label>
         </div>
       </div>
       <div id="transport" class="transport">
@@ -40,6 +40,7 @@
         <input id="timeline" type="range" min="0" max="0" value="0" aria-label="Frame" disabled>
         <output id="position" for="timeline">Frame —</output>
       </div>
+      <output id="timing" aria-label="Frame processing time"></output>
       <p id="status" role="status">Loading playback…</p>
       <div id="cameras" class="camera-grid" hidden>
         <section class="app-view">

@@ -17,6 +17,7 @@ struct Frame {
     std::size_t index;
     cv::Mat pixels;
     Clock::time_point readyAt;
+    double decodeMs;
 };
 
 using FramePair = std::array<Frame, 2>;

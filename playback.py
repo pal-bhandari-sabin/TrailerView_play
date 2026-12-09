@@ -5,16 +5,14 @@ from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import sys
-from tempfile import NamedTemporaryFile
 from threading import Lock
+from time import perf_counter
 from types import SimpleNamespace
 
 import cv2
 import numpy as np
-import scipy
 
 from run import ROOT, SOURCE, relative_file
 from recording import RECORDING_VIEWS
@@ -38,48 +36,10 @@ BEV_SIZE_PX = 1500
 VIDEO_DIR = Path("DATA/raw_video_test")
 EXPORT = "DATA/container_pose_coco.json"
 DISPLAY_MODES = ("raw", "perspective", "bev", "split", "fixed")
-DISPLAY_CACHE = ROOT / ".playback-cache"
 
 
 def json_bytes(value):
     return json.dumps(value, allow_nan=False, separators=(",", ":")).encode()
-
-
-def renderer_signature():
-    # Prepared images depend on both the player and the shared geometry implementation.
-    signature = hashlib.sha256(json_bytes([cv2.__version__, np.__version__, scipy.__version__]))
-    for path in [Path(__file__), *sorted((SOURCE / "cuboid_pose").rglob("*.py"))]:
-        signature.update(path.name.encode())
-        signature.update(hashlib.sha256(path.read_bytes()).digest())
-    return signature.hexdigest()
-
-
-def read_prepared(path, key):
-    try:
-        with path.open("rb") as stream:
-            if stream.readline(66) != key + b"\n":
-                return None
-            checksum = stream.readline(66)
-            payload = stream.read()
-            if checksum == hashlib.sha256(payload).hexdigest().encode() + b"\n":
-                return payload
-    except OSError:
-        pass
-    return None
-
-
-def write_prepared(path, key, payload):
-    path.parent.mkdir(exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
-        name = Path(temp.name)
-        try:
-            temp.write(key + b"\n" + hashlib.sha256(payload).hexdigest().encode() + b"\n")
-            temp.write(payload)
-            temp.close()
-            os.replace(name, path)
-        finally:
-            name.unlink(missing_ok=True)
-
 
 
 def require(condition, message):
@@ -259,6 +219,12 @@ def fixed_bev_maps(camera, reference, transform):
     return maps[0], maps[1]
 
 
+def fixed_lens(info):
+    reference = info["fisheye_reference"]
+    lens = ("K", "D", "xi", "K_rect", "R_rect", "raw_size", "output_size")
+    return info["size_px"], [reference.get(name) for name in lens]
+
+
 def pack_keypoints(uv, visibility, size, coverage=None):
     """Keep COCO order and only mark pixels represented in this view."""
     width, height = size
@@ -322,7 +288,6 @@ class VideoStore(PinPointStore):
 
 class Playback:
     def __init__(self):
-        self.renderer = renderer_signature()
         self.sources = SourceFiles()
         self.store = PinPointStore(SimpleNamespace(project_root=SOURCE))
         self.pairs = json.loads(relative_file(ROOT, EXPORT).read_bytes())["pairs"]
@@ -384,14 +349,15 @@ class Playback:
         return raw
 
     def frame(self, index, mode, *, record=False):
-        if not record:
-            return json.loads(self.display_payload(index, mode))
         require(0 <= index < len(self.pairs), "Frame index is outside the video.")
         require(mode in DISPLAY_MODES, "Unknown playback view.")
-        require(mode != "fixed", "Fixed BEV preview does not record.")
-        views = dict.fromkeys((mode, *RECORDING_VIEWS))
+        require(not record or mode != "fixed", "Fixed BEV preview does not record.")
+        views = dict.fromkeys((mode, *RECORDING_VIEWS)) if record else (mode,)
         with self.lock:
-            return self.render_frame(index, views)
+            start = perf_counter()
+            frame = self.render_frame(index, views)
+            frame["processing_ms"] = (perf_counter() - start) * 1000
+            return frame
 
     def verified_inputs(self, index, views):
         pair = self.pairs[index]
@@ -399,31 +365,11 @@ class Playback:
         saved = geometry(self.sources, self.store, pair) if tuple(views) != ("raw",) else None
         return observations, saved
 
-    def display_payload(self, index, mode, *, prepare=False):
-        require(0 <= index < len(self.pairs), "Frame index is outside the video.")
-        require(mode in DISPLAY_MODES, "Unknown playback view.")
-        pair = self.pairs[index]
-        with self.lock:
-            # Validate the actual decoded pixels and current source files even on a cache hit.
-            observations, saved = self.verified_inputs(index, (mode,))
-            labels = [annotation for _, _, annotation, _ in observations.values()]
-            inputs = [self.renderer, index, mode, pair, labels, saved and saved["result"]]
-            key = digest(json_bytes(inputs)).encode()
-            path = DISPLAY_CACHE / f"{index}-{mode}.frame"
-            cached = read_prepared(path, key)
-            if cached is not None:
-                return cached
-            frame = self.render_frame(index, (mode,), verified=(observations, saved))
-            payload = json_bytes(frame)
-            try:
-                write_prepared(path, key, payload)
-            except OSError:
-                if prepare:
-                    raise
-            return payload
+    def display_payload(self, index, mode):
+        return json_bytes(self.frame(index, mode))
 
-    def render_frame(self, index, views, *, verified=None):
-        observations, saved = verified if verified is not None else self.verified_inputs(index, views)
+    def render_frame(self, index, views):
+        observations, saved = self.verified_inputs(index, views)
         export = self.pairs[index]
         frame = {"index": index, "pair_id": export["pair_id"], "pair_name": export["name"],
                  "homography": (export.get("homography_reference") or {}).get("run_id", "Unassigned"),
@@ -448,7 +394,7 @@ class Playback:
         self.render_views(frame, observations, pair, coordinates, saved, reconstruction)
         return frame
 
-    def render_fixed_bev(self, observations, mapping):
+    def fixed_map(self, camera, number, info, mapping):
         canvas = mapping["canvas"]
         floor = mapping.get("metric_ground", {}).get("reference", {})
         require(canvas.get("metric") and floor.get("width_mm") and floor.get("length_mm"),
@@ -458,24 +404,42 @@ class Playback:
         scale = (side / BEV_EXTENT_M) / canvas["pixels_per_metre"]
         fit = np.array([[scale, 0, (side - scale * canvas["width_px"]) / 2],
                         [0, scale, (side - scale * canvas["height_px"]) / 2], [0, 0, 1.]])
+        reference = info["fisheye_reference"]
+        require(info["size_px"] == reference["raw_size"], f"{camera}: fisheye calibration size mismatch.")
+        matrix = np.asarray(mapping["matrices"][f"H{number}_to_canvas"], float)
+        sign = _ground_sign(matrix, canvas, anchor)
+        require(sign is not None, f"{camera}: invalid ground reference.")
+        transform = sign * (context_normalisation(side) @ (fit @ matrix))
+        key = fixed_lens(info), transform.tolist()
+        entry = self.fixed_maps.get(camera)
+        if entry is None or entry[0] != key:
+            entry = key, fixed_bev_maps(camera, reference, transform)
+            self.fixed_maps[camera] = entry
+        return entry[1]
+
+    def render_fixed_bev(self, observations, mapping):
         images = {}
         for number, camera in enumerate(CAMERAS, 1):
             pixels, info, _, _ = observations[camera]
-            reference = info["fisheye_reference"]
-            require(info["size_px"] == reference["raw_size"], f"{camera}: fisheye calibration size mismatch.")
-            matrix = np.asarray(mapping["matrices"][f"H{number}_to_canvas"], float)
-            sign = _ground_sign(matrix, canvas, anchor)
-            require(sign is not None, f"{camera}: invalid ground reference.")
-            transform = sign * (context_normalisation(side) @ (fit @ matrix))
-            # The source label can change between frames with identical calibration.
-            lens = [reference[name] for name in ("K", "D", "xi", "K_rect", "raw_size", "output_size")]
-            key = json.dumps([lens, reference.get("R_rect"), transform.tolist()])
-            entry = self.fixed_maps.get(camera)
-            if entry is None or entry[0] != key:
-                entry = key, fixed_bev_maps(camera, reference, transform)
-                self.fixed_maps[camera] = entry
-            images[camera] = png_base64(cv2.remap(pixels, *entry[1], cv2.INTER_LINEAR))
+            maps = self.fixed_map(camera, number, info, mapping)
+            images[camera] = png_base64(cv2.remap(pixels, *maps, cv2.INTER_LINEAR))
         return images
+
+    def prepare_fixed_bev(self):
+        first = self.pairs[0]
+        assignment = first["homography_reference"]
+        for pair in self.pairs[1:]:
+            assigned = pair["homography_reference"]
+            require(all(assigned[key] == assignment[key] for key in ("run_id", "result_path"))
+                    and all(fixed_lens(pair["images"][camera]) == fixed_lens(first["images"][camera])
+                            for camera in CAMERAS),
+                    "Native Fixed BEV requires the same calibration and ground mapping for every pair.")
+        mapping = geometry(self.sources, self.store, first)["result"]
+        maps = tuple(cv2.convertMaps(*self.fixed_map(camera, number, first["images"][camera], mapping),
+                                     cv2.CV_16SC2)
+                     for number, camera in enumerate(CAMERAS, 1))
+        self.fixed_maps.clear()
+        return maps
 
     def project_annotations(self, index, keypoints):
         export = self.pairs[index]

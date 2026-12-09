@@ -7,6 +7,7 @@ const cameraColors = { camera1: '#75ccf6', camera2: '#e78bcf' };
 const recordingViews = ['perspective', 'bev', 'split'];
 let manifest, playing = false, timer, index = 0, mode = 'raw', renderId = 0, started = false, shown;
 let recording = Promise.resolve(), recordingClient, recordingNumber = 0, lastRecordedIndex;
+let playbackVersion = 0, loading = Promise.resolve();
 
 function showStatus(message, error = false) {
   const status = byId('status');
@@ -26,12 +27,26 @@ function decodeView(frame, view) {
   }));
 }
 
-async function loadFrame(frameIndex, view, record) {
-  const query = record ? '?record=1' : '';
-  const response = await fetch('api/frame/' + frameIndex + '/' + view + query, { cache: 'no-store' });
-  const frame = await response.json();
-  if (!response.ok) throw new Error(frame.error || 'Could not process the video frame.');
-  return {frame, images: await decodeView(frame, view), view, record};
+function loadFrame(frameIndex, view, record) {
+  const version = playbackVersion;
+  const operation = loading.then(async () => {
+    if (version !== playbackVersion) return null;
+    const start = performance.now();
+    const query = record ? '?record=1' : '';
+    const response = await fetch('api/frame/' + frameIndex + '/' + view + query, { cache: 'no-store' });
+    if (version !== playbackVersion) {
+      await response.body?.cancel();
+      return null;
+    }
+    const frame = await response.json();
+    if (version !== playbackVersion) return null;
+    if (!response.ok) throw new Error(frame.error || 'Could not process the video frame.');
+    const images = await decodeView(frame, view);
+    return {frame, images, view, record, readyMs: performance.now() - start};
+  });
+  // Scrubbing or changing views can supersede queued work while a render is in progress.
+  loading = operation.catch(() => {});
+  return operation;
 }
 
 function drawCamera(canvas, image, camera, points, predictions) {
@@ -215,6 +230,7 @@ function showDetails(frame) {
 
 function stop() {
   playing = false;
+  playbackVersion += 1;
   clearTimeout(timer);
   byId('play').textContent = 'Play';
 }
@@ -236,7 +252,7 @@ async function showFrame(pending) {
         result = await loadFrame(frameIndex, currentMode, record);
       }
     }
-    if (request !== renderId) return false;
+    if (!result || request !== renderId) return false;
     shown = result;
     const {frame, images} = result;
     const split = currentMode === 'split';
@@ -259,6 +275,8 @@ async function showFrame(pending) {
     byId('timeline').setAttribute('aria-valuetext', 'Frame ' + frame.index);
     byId('position').textContent = 'Frame ' + frame.index + ' / ' + (manifest.frames - 1) +
       ' · ' + (frame.index / manifest.fps).toFixed(1) + ' s';
+    byId('timing').textContent = frame.processing_ms === undefined ? '' :
+      'Server ' + frame.processing_ms.toFixed(1) + ' ms · Ready ' + result.readyMs.toFixed(1) + ' ms';
     byId('previous').disabled = frame.index === 0;
     byId('next').disabled = frame.index === manifest.frames - 1;
     byId('details').hidden = false;
@@ -364,7 +382,6 @@ async function initialize() {
     button.addEventListener('click', () => {
       stop();
       mode = button.dataset.mode;
-      if (mode === 'fixed') byId('latest').checked = true;
       if (started) {
         void showFrame();
       } else {

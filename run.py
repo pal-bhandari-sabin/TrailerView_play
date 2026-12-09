@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 ROOT = Path(__file__).resolve().parent
-SOURCE = ROOT.parent / "TrailerView_zero_to_one"
+SOURCE = (ROOT.parent / "TrailerView_zero_to_one").resolve()
 STATIC = {"index.html", "player.css", "player.js"}
 SHARED = {
     "/app-shell.css": ("tools/app_shell.css", "text/css; charset=utf-8"),
@@ -131,10 +131,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=1111,
                         help="Local port to bind (default: %(default)s). Use 0 to pick a free port.")
-    parser.add_argument("--check", action="store_true", help="Verify the video frames, labels, and geometry, then exit.")
-    parser.add_argument("--save", action="store_true", help="Save played frames as three MP4s under output/.")
-    parser.add_argument("--prepare", action="store_true", help="Prepare the display views for fast playback, then exit.")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--check", action="store_true", help="Verify the video frames, labels, and geometry, then exit.")
+    actions.add_argument("--save", action="store_true", help="Save played frames as three MP4s under output/.")
+    actions.add_argument("--native", action="store_true", help="Replay Fixed BEV directly through OpenCV and print timings.")
+    parser.add_argument("--fps", type=float, help="Simulate this input rate for native replay (default: video rate).")
+    parser.add_argument("--threads", type=int, help="OpenCV worker count for native replay.")
+    parser.add_argument("--preview", action="store_true", help="Show the native Fixed BEV window.")
     args = parser.parse_args()
+    if not args.native and (args.preview or args.fps is not None or args.threads is not None):
+        parser.error("--preview, --fps, and --threads require --native")
+    if args.fps is not None and not 0.1 <= args.fps <= 240:
+        parser.error("--fps must be between 0.1 and 240")
+    if args.threads is not None and not 0 < args.threads <= 2**31 - 1:
+        parser.error("--threads must be a positive OpenCV worker count")
     playback = recording = None
     try:
         playback = load_playback()
@@ -142,13 +152,14 @@ def main():
             playback.check()
             print(f"Verified {len(playback.pairs)} video frame pairs, COCO labels, and saved geometry.")
             return 0
-        if args.prepare:
-            from playback import DISPLAY_MODES
+        if args.native:
+            from native_preview import replay
 
-            for index in range(len(playback.pairs)):
-                for mode in DISPLAY_MODES:
-                    print(f"Preparing frame {index + 1}/{len(playback.pairs)} ({mode})", flush=True)
-                    playback.display_payload(index, mode, prepare=True)
+            try:
+                replay(playback, args.fps if args.fps is not None else playback.fps,
+                       args.threads, args.preview)
+            except cv2.error as exc:
+                raise ValueError(str(exc)) from exc
             return 0
         if args.save:
             from recording import VideoRecordings

@@ -1,55 +1,30 @@
-# TrailerView Play
+# TrailerView Play 再生性能
 
-TrailerView Play reads two synchronized MP4s and their COCO JSON files. The Run screen offers Original fisheye, Perspective, Ground BEV, and Container Split.
+**1 fps のデモでは、2 台のカメラの同期フレーム 1 組あたり 1,000 ms が処理時間の目安です。** 初回処理後にこの目安を満たしたのは、固定俯瞰プレビューだけでした。
 
-## Run
-
-Keep `TrailerView_play/` and `TrailerView_zero_to_one/` as sibling folders. The launcher uses the source project's Python environment and its NumPy, OpenCV, and SciPy packages. Use Linux, macOS, or WSL for the source editor's POSIX dependencies.
-
-```sh
-python3 run.py
+```mermaid
+xychart-beta horizontal
+    title "初回を除くフレーム処理時間の中央値"
+    x-axis ["固定俯瞰", "1 fps の目安", "透視投影", "コンテナ分割", "地面俯瞰"]
+    y-axis "同期フレーム 1 組あたりの処理時間（ms）" 0 --> 4000
+    bar [418, 1000, 2315, 3671, 3733]
 ```
 
-Open the localhost URL printed in the terminal. Run `python3 run.py --check` to verify both videos, their label files, and the assigned geometry. A fresh run reads edits to JSON files.
+## フレーム別の処理時間
 
-Choose a view, then press **Play**. At 1 fps, each synchronized pair is displayed for one second. The player starts processing the next pair while the current one is on screen. Display playback caches each rendered frame in `.playback-cache/`. To prepare every view before pressing Play, run `python3 run.py --prepare` once, then launch normally. On a cache miss, the first request renders that view and saves it for later runs. Preparation takes time and uses disk space proportional to the number of frames and views. The player still verifies the video pixels and the relevant source geometry before using a prepared response. Changes to the inputs or renderer trigger a fresh render. You can remove the cache to reclaim the space. You can also pause, step, or scrub to a specific frame.
+各表示モードで、2 台のカメラの同期フレーム 5 組を測定しました。測定範囲はサーバーでのフレーム処理から応答データの生成までです。通信とブラウザーでの描画は測定範囲外です。
 
-### Live-style preview
+| 表示モード | フレーム 0 | フレーム 1 | フレーム 2 | フレーム 3 | フレーム 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 透視投影 | 2,969.1 ms | 3,018.4 ms | 1,952.7 ms | 1,806.4 ms | 2,677.3 ms |
+| 地面俯瞰 | 4,185.9 ms | 3,606.0 ms | 3,890.3 ms | 3,810.0 ms | 3,656.5 ms |
+| 固定俯瞰プレビュー | 1,853.5 ms | 291.5 ms | 425.6 ms | 413.6 ms | 422.0 ms |
+| コンテナ分割 | 4,863.0 ms | 3,682.1 ms | 3,651.9 ms | 3,660.2 ms | 4,562.5 ms |
 
-Select **Fixed BEV preview** and press **Play**. It shows both cameras using the saved ground mapping. Each pair is read and warped on demand. The first pair builds the projection maps, which are reused while the calibration and ground mapping stay the same. This view needs no container pose or seam.
+## 時間がかかる処理
 
-The preview enables **Skip late frames**. When processing falls behind, the player requests the pair closest to the current playback time and skips any overdue pairs in between. You can use this option with the other views or turn it off to see every pair. Recording always uses sequential playback.
+- **透視投影**では、画像補正用の変換マップの作成に約 **1,127 ms**、コンテナの位置と向きの推定に約 **597 ms** かかりました。
+- **地面俯瞰とコンテナ分割**では、俯瞰画像の座標と表示範囲の計算に約 **1,430〜1,460 ms**、透視投影用の変換マップの作成に約 **1,100 ms** かかりました。
+- **固定俯瞰プレビュー**では、初回の変換マップ作成に **1,293 ms** かかりました。マップを再利用する 2 組目以降は、画像変換が約 **10 ms**、PNG への変換が約 **196 ms**、幾何情報の検証が約 **132 ms** でした。
 
-### Save playback
-
-```sh
-python3 run.py --save
-```
-
-Press **Play** to record. Each recording goes into a timestamped subfolder of `output/` and uses the source FPS.
-
-- `perspective.mp4` shows Camera 1 and Camera 2 side by side in Perspective.
-- `ground_bev.mp4` shows Camera 1 and Camera 2 side by side in Ground BEV.
-- `container_split.mp4` shows both aligned cameras on their respective sides of the Container Split seam.
-
-Perspective and Ground BEV use the **Show keypoints** and **Show predicted points** settings from each recorded frame. Videos are finalized at the end of playback or when you press **Ctrl+C** in the launcher to finish a partial recording. Playback without `--save` creates no videos.
-
-## Inputs inside this project
-
-All playback inputs from the source project's `DATA/` folder were copied here:
-
-| File | Purpose |
-| --- | --- |
-| `DATA/raw_video_test/camera1_fisheye_1fps.mp4` and `camera2_fisheye_1fps.mp4` | Original video pixels |
-| Matching `.json` next to each MP4 | COCO observations, linked by `frame_index`, camera, and saved pair ID |
-| `DATA/container_pose_coco.json` | Pair order, lens calibration, container dimensions and clearance, archived-image hashes, and assigned homography |
-
-The player checks that each decoded frame matches the SHA-256-verified archived original from the sibling source project. It uses that project's saved homography results and original read-only geometry code. The per-video JSON supplies the observed corners for both the overlay and the runtime cuboid fit. When updating the inputs, preserve the matching frame indices and pair IDs. Refresh the full export when the source calibration or ground pair changes.
-
-## Developer guide
-
-- `playback.py` → `Playback.read_pair` reads from one open decoder per MP4 and seeks when requests fall out of sequence. It validates the COCO annotations and matches each decoded frame to its archived original.
-- `playback.py` → `render_perspective` reuses the source GUI's wide Mei rectification. It projects the measured and fitted corners into the view. The separate **Show predicted points** option uses yellow prime labels such as `3′` in Perspective and Ground BEV.
-- `playback.py` → `render_bev` and `render_split` reuse the saved homography and source BEV renderers. Full-frame BEV uses a 1500 × 1500 raster and a 6 m setting for the central metric region. Container Split shows the ground footprint and seam over the aligned camera imagery.
-- `run.py` serves relative paths and the local `/api/frame/<index>/<view>` endpoint. `player.js` decodes the response and draws both cameras on a shared timeline.
-- Prepared display responses contain the lossless rendered frames, masks, and overlay data. Recording renders all required views together. With `--save`, the browser sends the rendered canvases to `recording.py` for MP4 encoding. The runtime keeps no generated PNG files on disk.
+初回の変換マップ作成時間を除き、各処理の値はフレーム 1〜4 の中央値です。

@@ -19,6 +19,7 @@ constexpr auto windowName = "TrailerView C++ Ground BEV";
 
 struct Options {
     std::optional<double> fps;
+    std::optional<int> threads;
     std::string snapshot;
     bool preview = false;
 };
@@ -29,7 +30,7 @@ Options parseOptions(int argc, char* argv[]) {
         const std::string arg = argv[i];
         if (arg == "--help") {
             std::cout << "Run from the TrailerView_play directory.\n"
-                      << "Usage: trailerview_bev [--fps RATE] [--preview] [--snapshot FILE.png]\n"
+                      << "Usage: trailerview_bev [--fps RATE] [--threads COUNT] [--preview] [--snapshot FILE.png]\n"
                       << "Default: benchmark without a window at the source rate.\n"
                       << "Preview shows Camera 1 on the left and Camera 2 on the right.\n"
                       << "Press Q or Esc to quit the preview.\n";
@@ -42,6 +43,14 @@ Options parseOptions(int argc, char* argv[]) {
                 throw std::runtime_error("--fps must be between 0.1 and 240");
             }
             options.fps = fps;
+        } else if (arg == "--threads" && i + 1 < argc) {
+            std::size_t consumed = 0;
+            const std::string value = argv[++i];
+            const int threads = std::stoi(value, &consumed);
+            if (consumed != value.size() || threads <= 0) {
+                throw std::runtime_error("--threads must be a positive OpenCV worker count");
+            }
+            options.threads = threads;
         } else if (arg == "--snapshot" && i + 1 < argc) {
             options.snapshot = argv[++i];
         } else if (arg == "--preview") {
@@ -81,13 +90,14 @@ public:
     }
 
     void start(std::size_t camera, cv::VideoCapture& video, cv::Mat firstFrame,
-               std::size_t count, ReplayClock clock) {
-        threads_.emplace_back([this, camera, &video, first = std::move(firstFrame), count, clock]() mutable {
+               double firstDecodeMs, std::size_t count, ReplayClock clock) {
+        threads_.emplace_back([this, camera, &video, first = std::move(firstFrame),
+                               firstDecodeMs, count, clock]() mutable {
             try {
                 // The main thread warms up the decoder and transfers its
                 // first frame to this worker. From here on, only this worker
                 // accesses its VideoCapture.
-                buffer_.submit(camera, {0, std::move(first), Clock::now()});
+                buffer_.submit(camera, {0, std::move(first), Clock::now(), firstDecodeMs});
                 for (std::size_t index = 1; index < count; ++index) {
                     if (!buffer_.waitUntil(clock.due(index))) {
                         break;
@@ -97,10 +107,12 @@ public:
                     // destination here could overwrite a published frame
                     // while the render thread was still reading it.
                     cv::Mat pixels;
+                    const auto decodeStart = Clock::now();
                     if (!video.read(pixels)) {
                         throw std::runtime_error("Could not decode frame " + std::to_string(index));
                     }
-                    buffer_.submit(camera, {index, std::move(pixels), Clock::now()});
+                    const auto ready = Clock::now();
+                    buffer_.submit(camera, {index, std::move(pixels), ready, milliseconds(ready - decodeStart)});
                 }
                 buffer_.finish();
             } catch (const std::exception& error) {
@@ -121,9 +133,15 @@ bool previewClosed(int delay) {
 }
 
 int run(const Options& options) {
+#ifdef __linux__
+    if (options.preview && !std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY")) {
+        throw std::runtime_error("A desktop display is required for --preview");
+    }
+#endif
     // Keep OpenCV's own worker pool small. The two decoders also create
     // threads, and too many workers can compete for the same CPU cores.
-    cv::setNumThreads(2);
+    const int threads = options.threads.value_or(std::min(8, cv::getNumberOfCPUs()));
+    cv::setNumThreads(threads);
     const auto startup = Clock::now();
     const auto project = std::filesystem::current_path();
     const auto setup = prepareBev(project, project.parent_path() / "TrailerView_zero_to_one");
@@ -131,6 +149,7 @@ int run(const Options& options) {
     const auto videos = project / "DATA/raw_video_test";
     std::array<cv::VideoCapture, 2> captures;
     std::array<cv::Mat, 2> firstFrames;
+    std::array<double, 2> firstDecodeMs;
     double sourceFps = 0;
 
     for (std::size_t camera = 0; camera < captures.size(); ++camera) {
@@ -146,9 +165,11 @@ int run(const Options& options) {
             throw std::runtime_error("Camera videos must match each other and the exported pair count");
         }
         sourceFps = fps;
+        const auto decodeStart = Clock::now();
         if (!capture.read(firstFrames[camera])) {
             throw std::runtime_error("Cannot decode first frame of " + filename);
         }
+        firstDecodeMs[camera] = milliseconds(Clock::now() - decodeStart);
     }
 
     if (options.preview) {
@@ -163,30 +184,36 @@ int run(const Options& options) {
     }
 
     const double fps = options.fps.value_or(sourceFps);
+    const double budget = 1000.0 / fps;
     std::cout << std::fixed << std::setprecision(2)
               << "Ground BEV " << setup.runId << ", " << setup.pairCount << " pairs at "
-              << fps << " simulated pairs/s\n"
+              << fps << " simulated pairs/s (budget " << budget << " ms), OpenCV " << CV_VERSION
+              << ", " << threads << " OpenCV workers\n"
               << "Projection maps " << milliseconds(mapReady - startup)
               << " ms, startup before replay " << milliseconds(Clock::now() - startup) << " ms\n";
 
     std::size_t rendered = 0;
+    std::size_t late = 0;
+    std::vector<double> renderSamples;
     double totalRender = 0;
     double maxRender = 0;
     double maxAge = 0;
     double maxReadyGap = 0;
     bool quit = false;
-    cv::Mat joined;
+    const auto outputSize = setup.cameras[0].coordinates.size();
+    cv::Mat joined(outputSize.height, outputSize.width * 2, CV_8UC3);
+    std::array<cv::Mat, 2> views{
+        joined.colRange(0, outputSize.width), joined.colRange(outputSize.width, joined.cols)};
     PairBuffer buffer;
     {
         CaptureWorkers workers(buffer);
         const ReplayClock clock{Clock::now(), fps};
         for (std::size_t camera = 0; camera < captures.size(); ++camera) {
-            workers.start(camera, captures[camera], std::move(firstFrames[camera]), setup.pairCount, clock);
+            workers.start(camera, captures[camera], std::move(firstFrames[camera]),
+                          firstDecodeMs[camera], setup.pairCount, clock);
         }
 
-        std::array<cv::Mat, 2> views;
-        // The main thread is the only consumer. It can reuse all three
-        // output buffers and own the native preview window.
+        // Render directly into the two halves of the reusable display buffer.
         while (!buffer.done() && !quit) {
             const auto pair = buffer.take();
             if (!pair) {
@@ -197,7 +224,6 @@ int run(const Options& options) {
             const auto begin = Clock::now();
             setup.cameras[0].render(first.pixels, views[0]);
             setup.cameras[1].render(second.pixels, views[1]);
-            cv::hconcat(views.data(), views.size(), joined);
             const auto renderReady = Clock::now();
             if (options.preview) {
                 cv::imshow(windowName, joined);
@@ -212,16 +238,23 @@ int run(const Options& options) {
             const double render = milliseconds(renderReady - begin);
             const double age = milliseconds(presented - clock.due(first.index));
             const double queue = milliseconds(begin - std::max(first.readyAt, second.readyAt));
-            const double readyGap = std::abs(milliseconds(first.readyAt - second.readyAt));
+            const double readyGap = first.index == 0 ? 0 : std::abs(milliseconds(first.readyAt - second.readyAt));
             ++rendered;
+            late += age > budget;
+            renderSamples.push_back(render);
             totalRender += render;
             maxRender = std::max(maxRender, render);
             maxAge = std::max(maxAge, age);
             maxReadyGap = std::max(maxReadyGap, readyGap);
             std::cout << "Pair " << first.index << "  render " << render << " ms"
-                      << "  replay age " << age << " ms"
-                      << "  queue " << queue << " ms"
-                      << "  decoder ready gap " << readyGap << " ms" << std::endl;
+                      << "  replay age " << age << " ms";
+            if (first.index == 0) {
+                std::cout << "  queue n/a  decoder ready gap n/a";
+            } else {
+                std::cout << "  queue " << queue << " ms  decoder ready gap " << readyGap << " ms";
+            }
+            std::cout << "  decode camera 1/2 " << first.decodeMs << " / " << second.decodeMs
+                      << " ms" << std::endl;
         }
     } // Stop and join the capture workers even if processing or the user quits early.
 
@@ -240,9 +273,12 @@ int run(const Options& options) {
         }
         throw std::runtime_error("No synchronized pairs reached the renderer");
     }
+    std::sort(renderSamples.begin(), renderSamples.end());
+    const auto p95 = static_cast<std::size_t>(std::ceil(0.95 * renderSamples.size())) - 1;
     std::cout << "Average / max render " << totalRender / rendered << " / " << maxRender
-              << " ms, max replay age " << maxAge
-              << " ms, max decoder ready gap " << maxReadyGap << " ms\n";
+              << " ms, p95 render " << renderSamples[p95] << " ms, max replay age " << maxAge
+              << " ms, max decoder ready gap " << maxReadyGap
+              << " ms, " << late << '/' << rendered << " displayed pairs over budget\n";
     // Snapshot I/O is outside the timed path. Normal playback sends Mat
     // pixels straight to the consumer, with no PNG or Base64 round trips.
     if (!options.snapshot.empty() && !cv::imwrite(options.snapshot, joined)) {
