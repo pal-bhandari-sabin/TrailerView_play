@@ -2,9 +2,22 @@
 
 TrailerView Play reads two synchronized MP4s and their COCO JSON files. The Run screen offers Original fisheye, Perspective, Ground BEV, and Container Split.
 
-## Playback performance
+## Current playback measurements
 
-At **1 fps**, the player has **1,000 ms per synchronized camera pair**. Fixed BEV preview was the only profiled view within that budget after the first pair.
+Stage-only measurements on the five bundled camera pairs. Each view ran in a fresh Python process for both versions. Times cover the server request through JSON serialization.
+
+| View | First pair, before → after | Median of pairs 1–4, before → after |
+| --- | ---: | ---: |
+| Fixed BEV | 7,812 → 1,120 ms | 359 → 187 ms |
+| Perspective | 6,977 → 2,647 ms | 4,271 → 921 ms |
+| Ground BEV | 9,205 → 1,450 ms | 7,732 → 465 ms |
+| Container Split | 8,749 → 1,592 ms | 7,416 → 492 ms |
+
+For cached Fixed BEV, saved-geometry validation fell from **141 to 30 ms**, both remaps from **30 to 15 ms**, and the wall time for both PNGs from **118 to 60 ms**. In Ground BEV, the recurring render stage fell from **5,258 to 18 ms**, with about **280 ms** now spent in the separate joint pose fit. In Perspective, rebuilding a wide map for a changed focal length can still put a pair over the 1,000 ms interval.
+
+## Earlier playback measurements
+
+At **1 fps**, the player has **1,000 ms per synchronized camera pair**. In this earlier measurement, Fixed BEV preview was the only profiled view within that budget after the first pair.
 
 ```mermaid
 xychart-beta horizontal
@@ -41,9 +54,31 @@ Open the localhost URL printed in the terminal. Run `python3 run.py --check` to 
 
 Choose a view, then press **Play**. The browser holds the displayed frame pair and prepares at most one upcoming pair in memory. You can pause, step, or scrub to a specific frame. The timing readout shows server processing time and the time from requesting the pair until its images are decoded in the browser.
 
+### Find bottlenecks with timing debug
+
+```sh
+python3 run.py --debug
+```
+
+Open **Timing debug** in the player, select a view, and press **Play**. Turn off **Skip late frames** to measure every pair. The **Sample** selector follows the latest processed pair or lets you inspect an earlier one. Use **Track** to chart a single operation across recent pairs. The table ranks the selected pair's operations by wall-clock time and marks times above **30 ms** with ▲. **Total ms** sums all calls in the pair. **Max call ms** flags the slowest single call. The source interval at 1 fps is **1,000 ms** per pair.
+
+- **Fixed BEV** shows the map build, inverse projection solve, tiled ray-matrix multiplication, fisheye projection, remap, and PNG encoding. Start with a fresh process to capture a cold map build, then inspect later pairs with cached maps.
+- **Perspective, Ground BEV, and Container split** show pose fitting, saved-geometry validation, rendering, and split alignment where applicable. Add `--debug-functions` and choose **Function timings** to see the playback and shared geometry functions and common OpenCV operations. **Total ms** includes time in callees and **Self ms** shows time charged directly to the function. Use stage-only capture for latency comparisons. Function profiling adds overhead and runs PNG encodes in the request thread so cProfile can see them.
+- **Server frame total** runs from the frame request handler through JSON serialization, including any playback lock wait. It ends before writing the response to the browser. Stage and function timings can overlap. The player's **Ready** readout also covers receiving and decoding the images.
+
+Every completed frame request appends a row to the JSON Lines capture, including prefetched pairs and requests that fail after timing starts. The launcher prints the file path under `output/debug/`. Use `tail -f path/to/capture.jsonl` to follow it as playback runs. Use `--slow-ms 50` to change the threshold or `--debug-log /path/to/new-file.jsonl` to choose a new file. The live panel keeps the last 120 requests and charts up to 24 recent requests from the selected view and recording setting.
+
+Use the [performance source map](#performance-source-map) to jump from a timing row to the implementation.
+
+```sh
+python3 run.py --native --debug
+```
+
+Python native replay writes the same JSON Lines format. It includes map preparation as a startup entry and records camera decode, per-camera remap, queue wait, and replay age for each rendered pair. Add `--debug-functions` to profile native map preparation. The browser timing panel follows the browser launcher session.
+
 ### Live-style preview
 
-Select **Fixed BEV preview** and press **Play**. It shows both cameras using the saved ground mapping. Each pair is read and warped on demand. The first pair builds the projection maps, which are reused while the calibration and ground mapping stay the same. This view needs no container pose or seam.
+Select **Fixed BEV preview** and press **Play**. It shows both cameras using the saved ground mapping. Each pair is read and warped on demand. Fixed BEV and Ground BEV share the projection maps for the same calibration and ground transform. Fixed BEV needs no container pose or seam.
 
 **Skip late frames** keeps playback near the video clock when processing falls behind. Turn it off to see every pair. Recording always uses sequential playback.
 
@@ -96,7 +131,50 @@ Browser playback and `--check` verify each decoded frame against the SHA-256-ver
 ## Developer guide
 
 - `playback.py` → `Playback.read_pair` reads from one open decoder per MP4 and seeks when requests fall out of sequence. It validates the COCO annotations and matches each decoded frame to its archived original.
-- `playback.py` → `render_perspective` reuses the source GUI's wide Mei rectification. It projects the measured and fitted corners into the view. The separate **Show predicted points** option uses yellow prime labels such as `3′` in Perspective and Ground BEV.
-- `playback.py` → `render_bev` and `render_split` reuse the saved homography and source BEV renderers. Full-frame BEV uses a 1500 × 1500 raster and a 6 m setting for the central metric region. Container Split shows the ground footprint and seam over the aligned camera imagery.
+- `playback.py` → `render_perspective` applies wide Mei rectification from maps cached by effective calibration. It projects the measured and fitted corners into the view. The separate **Show predicted points** option uses yellow prime labels such as `3′` in Perspective and Ground BEV.
+- `playback.py` → `render_bev` remaps verified fisheye frames to a 1500 × 1500 raster with a 6 m central metric region. `render_shared_bev` handles inputs outside the direct path. Container Split shows the ground footprint and seam over the aligned camera imagery.
 - `run.py` serves relative paths and the local `/api/frame/<index>/<view>` endpoint. `player.js` decodes the response and draws both cameras on a shared timeline.
 - Browser display responses contain the lossless rendered frames, masks, and overlay data. With `--save`, the browser explicitly sends the rendered canvases to `recording.py` for MP4 encoding.
+
+## Performance source map
+
+Browser requests enter `PlaybackHandler.do_GET` in [run.py](run.py). Read `Playback.display_payload`, `Playback.frame`, and `Playback.render_frame` in [playback.py](playback.py) to follow the request from the playback lock through frame verification, rendering, and JSON serialization.
+
+```text
+Playback.render_frame
+  → verified_inputs → read_pair → VideoReader.read + verified_frame
+                    → geometry for projected views
+  → Original fisheye → encode original frames
+  → Fixed BEV → fixed_map → remap → encode
+  → Perspective / Ground BEV / Container Split
+    → project_annotations → reconstruction_preview → render_views
+```
+
+Ground BEV and Container Split share one ground render when requested together. Container Split then aligns the donor camera's context and encodes the warped layer in `render_split`.
+
+### Search phrases and timing rows
+
+All seven phrases appear in comments in `playback.py`. Use the phrase to find the code and the timing row to find its measurement.
+
+| Search phrase | Implementation in `playback.py` | Timing debug row |
+| --- | --- | --- |
+| Saved geometry validation | `geometry`, called by `Playback.verified_inputs` and `Playback.prepare_fixed_bev` | **Validate saved geometry**, **Resolve saved homography**, **Verify calibration images** |
+| Ray matrix multiply loop | `fixed_bev_maps`, at `cv2.transform(rays, inverse)` | **Multiply fixed BEV ray matrix** per camera |
+| PNG encoding | `encode_png`, `png_base64`, and `Playback.encode_png_batch` | **Encode fixed BEV PNG** per camera, **Encode fixed BEV PNG · pair** |
+| Remapping both cameras | `Playback.render_fixed_bev` calls `Playback.remap_fixed_camera` for each camera | **Remap fixed BEV** per camera |
+| BEV rendering | `render_bev`, called by `Playback.render_views` for Ground BEV and Container Split | **Render ground BEV** |
+| Container pose fitting | `Playback.render_frame` calls `calibrated_pose` and can fall back to `pose_reconstruction` in [playback_pose.py](playback_pose.py) | **Fit calibrated scenes**, **Fit container pose** |
+| Map construction | `Playback.fixed_map` checks the cache and calls `fixed_bev_maps` on a miss. | **Get fixed BEV maps**, **Build fixed BEV maps** per camera |
+
+### Follow the expensive work
+
+- **Saved geometry and input verification.** `SourceFiles` reads and checks protected file hashes for each pair and shares those reads across validations of the pair. `PlaybackSourceStore` reuses image dimensions by content hash and normalized calibration records while the dataset file is current. `verified_frame` compares decoded MP4 pixels with the archived PNG on first use and checks the decoded pixel hash when revisiting the same archive. The homography checks still run through `resolve_pair_homography` in `TrailerView_zero_to_one/cuboid_pose/homography_binding.py`.
+- **Map building and remap.** `fixed_bev_maps` prepares the inverse and a small ray-angle lookup table, then builds the 1500 × 1500 maps in blocks of up to 128 rows. It runs the ray-matrix multiply through OpenCV and reuses intermediate values in the Mei lens and mask calculations. **Max call ms** is the slowest tile and **Total ms** sums the tiles for one camera. `Playback.fixed_map` keeps one entry per camera, keyed by lens parameters and the effective transform. `Playback.remap_fixed_camera` samples the covered rectangle and leaves the outside black.
+- **PNG work.** `encode_png` uses lossless OpenCV compression and `png_base64` formats it for the browser. **Pair** measures wall-clock time across the parallel encodes. Split also reuses the reference coverage PNG while its map stays current. **Encode renderer input PNGs** appears when Ground BEV uses the shared fallback, which accepts encoded image bytes.
+- **Ground BEV and Perspective.** The direct Ground BEV path in `render_bev` uses the Fixed BEV maps and their validity mask on the decoded frames. The shared fallback remains in `render_shared_bev` and calls `surface_canvas_preview` in the sibling project. For Perspective, follow **Build wide perspective maps**, **Remap wide perspective**, and **Encode wide perspective PNG**. The map key includes the focal length, which can change to keep observed corners inside the view.
+- **Pose fitting.** `calibrated_pose` in `playback_pose.py` uses rectified corners to fit the joint metric pose through `calibrated_scenes` in the sibling project's `cuboid_pose/metric_cuboid.py`. Recording can reuse the same result across views. The fallback `pose_reconstruction` calls the independent full-corner fits in `pinned_cuboid.py` and skips the editor's leave-one-corner-out diagnostics. Pose results are cached by their inputs. Use a fresh launcher process for each view when comparing cold fits.
+
+### Native replay files
+
+- [native_preview.py](native_preview.py) contains the Python replay loop. `Playback.prepare_fixed_bev` checks that the clip uses one calibration and mapping, builds both maps at startup, and converts them with `cv2.convertMaps`. `replay` remaps each camera directly into its half of a reusable NumPy output image.
+- [cpp/bev.cpp](cpp/bev.cpp) contains the native C++ equivalents. `prepareBev` checks the saved run and fixed calibration. `buildMap` traces rays per output pixel in parallel, and `BevMap::render` calls `cv::remap`. [cpp/main.cpp](cpp/main.cpp) calls `BevMap::render` twice for each matched pair. The C++ **Projection maps** startup timing also covers reading and validating the saved geometry.

@@ -1,6 +1,7 @@
 """Replay synchronized frames through the native OpenCV Fixed BEV pipeline."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from math import ceil
 import os
@@ -12,7 +13,8 @@ from time import perf_counter
 import cv2
 import numpy as np
 
-from playback import CAMERAS, require
+from frame_debug import measure, profile_functions
+from playback import CAMERAS, fixed_remap_bounds, require
 
 
 WINDOW = "TrailerView Python Fixed BEV"
@@ -107,7 +109,7 @@ def window_closed(delay):
     return cv2.waitKey(delay) in (ord("q"), ord("Q"), 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1
 
 
-def replay(player, fps, threads=None, preview=False):
+def replay(player, fps, threads=None, preview=False, *, debug=None):
     if preview:
         require(not sys.platform.startswith("linux") or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"),
                 "A desktop display is required for --preview.")
@@ -118,13 +120,21 @@ def replay(player, fps, threads=None, preview=False):
     threads = threads if threads is not None else min(8, cv2.getNumberOfCPUs())
     cv2.setNumThreads(threads)
     startup = perf_counter()
-    maps = player.prepare_fixed_bev()
-    map_ms = (perf_counter() - startup) * 1000
+    with debug.sample(None, "native-fixed") if debug is not None else nullcontext():
+        with profile_functions():
+            maps = measure("Prepare native fixed BEV maps", player.prepare_fixed_bev)
+        map_ms = (perf_counter() - startup) * 1000
     sizes = [player.pairs[0]["images"][camera]["size_px"] for camera in CAMERAS]
     first = [decode(player.readers[camera], 0, size) for camera, size in zip(CAMERAS, sizes)]
     height, width = maps[0][0].shape[:2]
-    joined = np.empty((height, width * 2, 3), dtype=np.uint8)
+    joined = np.zeros((height, width * 2, 3), dtype=np.uint8)
     views = joined[:, :width], joined[:, width:]
+    remap_targets = []
+    for (coordinates, fractions), view in zip(maps, views):
+        bounds = fixed_remap_bounds(coordinates[..., 0])
+        remap_targets.append(
+            (coordinates[bounds], fractions[bounds], view[bounds]) if bounds is not None else None
+        )
     count = len(player.pairs)
     period = 1 / fps
     print(f"Python Fixed BEV, {count} pairs at {fps:.2f} simulated pairs/s "
@@ -157,17 +167,32 @@ def replay(player, fps, threads=None, preview=False):
                     if pair is None:
                         quit_preview = preview and window_closed(1)
                         continue
-                    begin = perf_counter()
-                    for current, (coordinates, fractions), view in zip(pair, maps, views):
-                        cv2.remap(current.pixels, coordinates, fractions, cv2.INTER_LINEAR, dst=view)
-                    render_end = perf_counter()
-                    if preview:
-                        cv2.imshow(WINDOW, joined)
-                        quit_preview = window_closed(1)
-                    end = perf_counter() if preview else render_end
                     index = pair[0].index
-                    render_ms = (render_end - begin) * 1000
-                    age_ms = (end - deadline(index)) * 1000
+                    with debug.sample(index, "native-fixed") if debug is not None else nullcontext() as trace:
+                        begin = perf_counter()
+                        # Remapping both cameras. Update the covered region in
+                        # each half of the reusable, initially black image.
+                        for number, (current, target) in enumerate(zip(pair, remap_targets), 1):
+                            if target is not None:
+                                coordinates, fractions, view = target
+                                measure(f"Remap fixed BEV · camera {number}", cv2.remap,
+                                        current.pixels, coordinates, fractions, cv2.INTER_LINEAR, dst=view)
+                        render_end = perf_counter()
+                        if preview:
+                            cv2.imshow(WINDOW, joined)
+                            quit_preview = window_closed(1)
+                        end = perf_counter() if preview else render_end
+                        render_ms = (render_end - begin) * 1000
+                        age_ms = (end - deadline(index)) * 1000
+                        if trace is not None:
+                            for number, current in enumerate(pair, 1):
+                                trace.add(f"Decode video · camera {number}", current.decode * 1000)
+                            trace.add("Native render total", render_ms)
+                            trace.add("Native replay age", age_ms)
+                            if index:
+                                trace.add("Wait in native pair queue", (begin - max(frame.ready for frame in pair)) * 1000)
+                            if preview:
+                                trace.add("Submit native preview and handle window events", (end - render_end) * 1000)
                     queue = ready_gap = "n/a"
                     if index:
                         queue = f"{(begin - max(frame.ready for frame in pair)) * 1000:.2f} ms"

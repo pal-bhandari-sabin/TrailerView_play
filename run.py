@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Decode and render TrailerView playback on the local device."""
 import argparse
+from contextlib import ExitStack
+from datetime import datetime, timezone
 import errno
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 import sys
 from pathlib import Path, PurePosixPath
-from urllib.parse import unquote, urlsplit
-from uuid import UUID
+from urllib.parse import parse_qs, unquote, urlsplit
+from uuid import UUID, uuid4
+
+from frame_debug import DebugCapture
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = (ROOT.parent / "TrailerView_zero_to_one").resolve()
-STATIC = {"index.html", "player.css", "player.js"}
+STATIC = {"index.html", "player.css", "player.js", "debug_panel.js"}
 SHARED = {
     "/app-shell.css": ("tools/app_shell.css", "text/css; charset=utf-8"),
     "/synthetic-blend.js": ("tools/synthetic_blend.js", "text/javascript; charset=utf-8"),
@@ -33,9 +38,10 @@ def relative_file(root, name):
 
 
 class PlaybackHandler(SimpleHTTPRequestHandler):
-    def __init__(self, *args, playback, recording=None, **kwargs):
+    def __init__(self, *args, playback, recording=None, debug=None, **kwargs):
         self.playback = playback
         self.recording = recording
+        self.debug = debug
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
     def reply(self, status, content, content_type="application/json"):
@@ -52,20 +58,38 @@ class PlaybackHandler(SimpleHTTPRequestHandler):
     def json_reply(self, status, value):
         self.reply(status, json.dumps(value, allow_nan=False, separators=(",", ":")).encode())
 
+    def log_request(self, code="-", size="-"):
+        if code != 200 or urlsplit(self.path).path != "/api/debug":
+            super().log_request(code, size)
+
     def do_GET(self):
         url = urlsplit(self.path)
         path = url.path
         if path == "/api/sequence":
-            self.json_reply(200, {**self.playback.metadata(), "save": self.recording is not None})
+            metadata = {**self.playback.metadata(), "save": self.recording is not None}
+            if self.debug is not None:
+                metadata["debug"] = {"threshold_ms": self.debug.threshold_ms,
+                                     "functions": self.debug.source is not None}
+            self.json_reply(200, metadata)
+        elif path == "/api/debug" and self.debug is not None:
+            try:
+                after = int(parse_qs(url.query).get("after", ["0"])[0])
+            except ValueError:
+                self.json_reply(400, {"error": "Expected an integer debug sequence."})
+                return
+            self.json_reply(200, {"samples": self.debug.recent(after)})
         elif path.startswith("/api/frame/"):
             try:
                 index, mode = path.removeprefix("/api/frame/").split("/")
+                index = int(index)
                 record = self.recording is not None and url.query == "record=1"
-                if record:
-                    frame = self.playback.frame(int(index), mode, record=True)
-                    self.json_reply(200, frame)
+                if self.debug is not None:
+                    with self.debug.sample(index, mode, record=record) as trace:
+                        with trace.span("Server frame total"):
+                            payload = self.playback.display_payload(index, mode, record=record)
                 else:
-                    self.reply(200, self.playback.display_payload(int(index), mode))
+                    payload = self.playback.display_payload(index, mode, record=record)
+                self.reply(200, payload)
             except (ValueError, OSError, KeyError, TypeError, IndexError, cv2.error) as exc:
                 self.json_reply(422, {"error": str(exc)})
                 return
@@ -138,6 +162,11 @@ def main():
     parser.add_argument("--fps", type=float, help="Simulate this input rate for native replay (default: video rate).")
     parser.add_argument("--threads", type=int, help="OpenCV worker count for native replay.")
     parser.add_argument("--preview", action="store_true", help="Show the native Fixed BEV window.")
+    parser.add_argument("--debug", action="store_true", help="Capture per-stage frame timings in a JSONL log.")
+    parser.add_argument("--slow-ms", type=float, help="Flag frame stage totals above this many ms (default: 30).")
+    parser.add_argument("--debug-log", type=Path, help="Create the JSONL capture at this path (default: output/debug/).")
+    parser.add_argument("--debug-functions", action="store_true",
+                        help="Also profile functions during browser playback or native map preparation.")
     args = parser.parse_args()
     if not args.native and (args.preview or args.fps is not None or args.threads is not None):
         parser.error("--preview, --fps, and --threads require --native")
@@ -145,19 +174,31 @@ def main():
         parser.error("--fps must be between 0.1 and 240")
     if args.threads is not None and not 0 < args.threads <= 2**31 - 1:
         parser.error("--threads must be a positive OpenCV worker count")
-    playback = recording = None
+    if not args.debug and (args.slow_ms is not None or args.debug_log is not None or args.debug_functions):
+        parser.error("--slow-ms, --debug-log, and --debug-functions require --debug")
+    if args.debug and args.check:
+        parser.error("--debug requires browser playback or --native")
+    threshold = args.slow_ms if args.slow_ms is not None else 30
+    if not math.isfinite(threshold) or threshold <= 0:
+        parser.error("--slow-ms must be a finite positive number")
+    playback = recording = debug = None
     try:
         playback = load_playback()
         if args.check:
             playback.check()
             print(f"Verified {len(playback.pairs)} video frame pairs, COCO labels, and saved geometry.")
             return 0
+        if args.debug:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            log = args.debug_log or ROOT / "output" / "debug" / f"{stamp}-{uuid4().hex[:8]}.jsonl"
+            debug = DebugCapture(log.expanduser().resolve(), threshold, SOURCE if args.debug_functions else None)
+            print(f"Timing debug enabled (>{threshold:g} ms). Log {debug.log}", flush=True)
         if args.native:
             from native_preview import replay
 
             try:
                 replay(playback, args.fps if args.fps is not None else playback.fps,
-                       args.threads, args.preview)
+                       args.threads, args.preview, debug=debug)
             except cv2.error as exc:
                 raise ValueError(str(exc)) from exc
             return 0
@@ -165,7 +206,7 @@ def main():
             from recording import VideoRecordings
 
             recording = VideoRecordings(ROOT / "output", playback.fps)
-        handler = partial(PlaybackHandler, playback=playback, recording=recording)
+        handler = partial(PlaybackHandler, playback=playback, recording=recording, debug=debug)
         try:
             server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
         except OSError as exc:
@@ -183,10 +224,13 @@ def main():
     except (OSError, ValueError, KeyError) as exc:
         parser.exit(1, f"TrailerView Play: {exc}\n")
     finally:
-        if playback:
-            playback.close()
-        if recording:
-            recording.close()
+        with ExitStack() as cleanup:
+            if recording:
+                cleanup.callback(recording.close)
+            if playback:
+                cleanup.callback(playback.close)
+            if debug is not None:
+                cleanup.callback(debug.close)
     return 0
 
 

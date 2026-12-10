@@ -141,6 +141,7 @@ double firstTurningRadiusSquared(double k1, double k2) {
 }
 
 BevMap buildMap(const Lens& lens, const cv::Matx33d& savedToCanvas, json_object* mapping) {
+    // Map construction. Build one fixed-point lookup map per camera at startup.
     auto* canvas = field(mapping, "canvas", json_type_object);
     auto* ground = field(mapping, "metric_ground", json_type_object);
     auto* floor = field(ground, "reference", json_type_object);
@@ -187,6 +188,8 @@ BevMap buildMap(const Lens& lens, const cv::Matx33d& savedToCanvas, json_object*
                 const double angle = radius <= 1.0 ? std::atan(radius)
                     : pi / 4.0 + (radius - 1.0) * (3.0 * pi / 4.0);
                 const double radialScale = radius > 0.0 ? std::sin(angle) / radius : 0.0;
+                // Ray matrix multiply loop. Apply the combined transform to
+                // each output pixel's ray before projecting it onto the sensor.
                 const auto ray = toCameraRay * cv::Vec3d(nx * radialScale, ny * radialScale, std::cos(angle));
 
                 // Mei projection onto the sensor. Keep the usable branch
@@ -222,6 +225,7 @@ BevMap buildMap(const Lens& lens, const cv::Matx33d& savedToCanvas, json_object*
 } // namespace
 
 void BevMap::render(const cv::Mat& fisheye, cv::Mat& output) const {
+    // Sample one camera using the coordinates and fractions from buildMap.
     if (fisheye.size() != inputSize || fisheye.type() != CV_8UC3) {
         throw std::runtime_error("Decoded frame does not match the camera calibration");
     }
@@ -229,6 +233,8 @@ void BevMap::render(const cv::Mat& fisheye, cv::Mat& output) const {
 }
 
 BevSetup prepareBev(const std::filesystem::path& project, const std::filesystem::path& source) {
+    // Saved geometry validation for fixed replay. Verify the assigned run
+    // and check that every pair can use the same camera maps.
     const auto exportData = readJson(project / "DATA/container_pose_coco.json");
     auto* pairs = field(exportData.get(), "pairs", json_type_array);
     const std::size_t pairCount = json_object_array_length(pairs);

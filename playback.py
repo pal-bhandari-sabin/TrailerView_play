@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Decode synchronized MP4 frame pairs and render the selected view in memory."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
@@ -14,11 +15,12 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
+from frame_debug import CURRENT_TRACE, measure, profile_functions, span
 from run import ROOT, SOURCE, relative_file
 from recording import RECORDING_VIEWS
 
 sys.path.insert(0, str(SOURCE))
-from cuboid_pose.cuboid_reconstruction import reconstruction_preview
+from playback_pose import calibrated_pose, pose_reconstruction
 from cuboid_pose.metric_cuboid import calibrated_scenes
 from cuboid_pose.ground_blend import (
     _decode_png, _ground_homography, _ground_quad, _warp_context,
@@ -26,9 +28,9 @@ from cuboid_pose.ground_blend import (
 from cuboid_pose.homography_binding import mapping_compatibility_reason, resolve_pair_homography
 from cuboid_pose.paired_image_annotator import ANNOTATION_EDGES, MeiRectifier, POINT_LABELS
 from cuboid_pose.pin_point import CAMERAS, PinPointStore
-from cuboid_pose.surface_canvas import surface_canvas_preview
+from cuboid_pose.surface_canvas import _anchored_canvas, surface_canvas_preview
 from cuboid_pose.synthetic_preview_cache import full_frame_processing_surface
-from cuboid_pose.wide_perspective import _ground_sign, context_normalisation, context_pixels, context_rays, wide_camera_preview
+from cuboid_pose.wide_perspective import _ground_sign, context_normalisation, context_pixels
 
 # Match the defaults of Synthetic poses → Ground BEV → Container split.
 BEV_EXTENT_M = 6
@@ -53,17 +55,92 @@ def digest(data):
 
 class SourceFiles:
     """Check for changes to protected source files within a player session."""
-    def __init__(self):
+    def __init__(self, root=SOURCE):
+        self.root = root
         self.hashes = {}
+        self.json_values = {}
+        self.image_sizes = {}
+        self.video_pixels = {}
+        self.frame_reads = None
+
+    @contextmanager
+    def frame_snapshot(self):
+        # Reuse the exact bytes when several checks read a file in one pair.
+        # Start each new pair with fresh file reads and hashes.
+        self.frame_reads = {}
+        try:
+            yield
+        finally:
+            self.frame_reads = None
 
     def read(self, name):
-        data = relative_file(SOURCE, name).read_bytes()
+        return self.read_with_digest(name)[0]
+
+    def read_with_digest(self, name):
+        if self.frame_reads is not None and name in self.frame_reads:
+            return self.frame_reads[name]
+        data = relative_file(self.root, name).read_bytes()
         checksum = digest(data)
         require(self.hashes.setdefault(name, checksum) == checksum, f"Protected source changed during playback. Restart after restoring: {name}")
-        return data
+        if self.frame_reads is not None:
+            self.frame_reads[name] = data, checksum
+        return data, checksum
 
     def json(self, name):
-        return json.loads(self.read(name))
+        data = self.read(name)
+        if name not in self.json_values:
+            self.json_values[name] = json.loads(data)
+        return self.json_values[name]
+
+
+class PlaybackSourceStore(PinPointStore):
+    """Supply verified image metadata to the shared saved-geometry checks."""
+
+    def __init__(self, files):
+        super().__init__(SimpleNamespace(project_root=files.root))
+        self.files = files
+        self.datasets = {}
+
+    def dataset(self, mode):
+        if mode not in ("surface", "disc"):
+            return super().dataset(mode)
+        path = self.dataset_path(mode)
+        try:
+            stamp = self.dataset_stamp(path)
+        except FileNotFoundError:
+            return super().dataset(mode)
+        entry = self.datasets.get(mode)
+        if entry is not None and entry[0] == stamp:
+            return entry[1]
+        dataset = super().dataset(mode)
+        # Reuse the normalized read-only records. geometry still hashes the
+        # assigned source dataset on every request.
+        try:
+            if self.dataset_stamp(path) == stamp:
+                self.datasets[mode] = stamp, dataset
+        except FileNotFoundError:
+            pass
+        return dataset
+
+    @staticmethod
+    def dataset_stamp(path):
+        status = path.stat()
+        return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+    def image(self, value):
+        if not isinstance(value, dict) or not value.get("path"):
+            return super().image(value)
+        path = self.safe_image_path(value["path"])
+        name = path.relative_to(self.root).as_posix()
+        data, checksum = self.files.read_with_digest(name)
+        require(0 < len(data) <= 24 * 1024 * 1024, "Each image must be no larger than 24 MiB.")
+        size = self.files.image_sizes.get(checksum)
+        if size is None:
+            pixels = measure("Decode calibration archive", cv2.imdecode,
+                             np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            require(pixels is not None, f"Could not decode image: {path.name}")
+            size = self.files.image_sizes[checksum] = pixels.shape[1::-1]
+        return {"filename": path.name, "source_path": name, "size_px": list(size), "sha256": checksum}, data
 
 
 def parse_camera(camera, count):
@@ -124,16 +201,31 @@ def verified_frame(files, frame, pair, camera, image):
     require(image["file_name"] == info["path"] and image["pair_id"] == pair["pair_id"]
             and image["camera"] == camera and [image["width"], image["height"]] == info["size_px"],
             f"{camera} frame {image['frame_index']}: annotation references a different image.")
-    archive = files.read(info["path"])
-    require(digest(archive) == info["sha256"], f"Saved fisheye image checksum changed: {info['path']}")
-    original = cv2.imdecode(np.frombuffer(archive, dtype=np.uint8), cv2.IMREAD_COLOR)
-    require(np.array_equal(frame, original), f"{camera} frame {image['frame_index']}: MP4 pixels differ from the archive.")
+    label = f"camera {CAMERAS.index(camera) + 1}"
+    with span(f"Read and hash archived image · {label}"):
+        archive, checksum = files.read_with_digest(info["path"])
+        require(checksum == info["sha256"], f"Saved fisheye image checksum changed: {info['path']}")
     require(list(frame.shape[1::-1]) == info["size_px"],
             f"{camera} frame {image['frame_index']}: MP4 dimensions differ from the annotations.")
+    cached = files.video_pixels.get(checksum)
+    if cached is None:
+        original = measure(f"Decode archived PNG · {label}", cv2.imdecode,
+                           np.frombuffer(archive, dtype=np.uint8), cv2.IMREAD_COLOR)
+        with span(f"Compare decoded pixels · {label}"):
+            matches = np.array_equal(frame, original)
+            if matches:
+                files.image_sizes[checksum] = original.shape[1::-1]
+                files.video_pixels[checksum] = original.shape, original.dtype, digest(original)
+    else:
+        with span(f"Compare decoded pixels · {label}"):
+            matches = cached == (frame.shape, frame.dtype, digest(np.ascontiguousarray(frame)))
+    require(matches, f"{camera} frame {image['frame_index']}: MP4 pixels differ from the archive.")
     return info
 
 
 def encode_png(frame):
+    # PNG encoding. OpenCV compresses the pixels here. png_base64 adds the
+    # browser's text encoding after compression.
     ok, png = cv2.imencode(".png", frame)
     require(ok, "Unable to encode playback frame.")
     return png.tobytes()
@@ -143,7 +235,15 @@ def png_base64(frame):
     return base64.b64encode(encode_png(frame)).decode("ascii")
 
 
+def timed_png(frame):
+    start = perf_counter()
+    encoded = png_base64(frame)
+    return encoded, (perf_counter() - start) * 1000
+
+
 def geometry(files, store, pair):
+    # Saved geometry validation. Match the export to the saved pair, then
+    # check the assigned homography, calibration images, and lens compatibility.
     id_ = pair["pair_id"]
     current = store.saved("ground", id_)["pair"]
     require(all(current.get(key) == pair.get(key)
@@ -151,25 +251,29 @@ def geometry(files, store, pair):
             f"{id_}: the exported pair differs from the current saved pair. Refresh the playback inputs.")
     relative = pair["homography_reference"]["result_path"]
     files.read(relative)
-    saved = resolve_pair_homography(store, pair)
+    saved = measure("Resolve saved homography", resolve_pair_homography, store, pair)
     mode = saved["result"]["source"].get("mode", "surface")
     path = store.dataset_path(mode)
-    dataset = files.json(path.relative_to(SOURCE).as_posix())
+    dataset = files.json(path.relative_to(files.root).as_posix())
     used_pairs = {entry["pair_id"] for entry in saved["result"]["source"]["pairs"]}
-    for observation in dataset["pairs"]:
-        if observation["pair_id"] in used_pairs:
-            for image in observation["images"].values():
-                require(digest(files.read(image["path"])) == image["sha256"],
-                        f"Saved calibration image checksum changed: {image['path']}")
+    with span("Verify calibration images"):
+        for observation in dataset["pairs"]:
+            if observation["pair_id"] in used_pairs:
+                for image in observation["images"].values():
+                    _, checksum = files.read_with_digest(image["path"])
+                    require(checksum == image["sha256"],
+                            f"Saved calibration image checksum changed: {image['path']}")
     require(not saved["stale"], f"{id_}: assigned homography is stale. {' '.join(saved['stale_reasons'])}")
     reason = mapping_compatibility_reason(pair, saved["result"])
     require(reason is None, reason)
     return saved
 
 
-def render_bev(store, pair, saved, reconstruction):
-    # The same projection, anchored footprint, and aligned context used by the
-    # original Ground BEV tab.
+def render_shared_bev(observations, pair, saved, reconstruction):
+    # Retain the shared renderer for inputs outside the direct fisheye path.
+    with span("Encode renderer input PNGs"):
+        store = VideoStore({info["path"]: encode_png(pixels)
+                            for pixels, info, _, _ in observations.values()})
     result = surface_canvas_preview(
         store, pair, {"reconstruction": reconstruction}, view="bev_full", saved_mapping=saved,
         bev_extent_m=BEV_EXTENT_M, bev_size_px=BEV_SIZE_PX,
@@ -177,46 +281,209 @@ def render_bev(store, pair, saved, reconstruction):
     require(result["status"] == "ok", result.get("reason", "Ground BEV is unavailable."))
     surface = full_frame_processing_surface(result)
     require(surface["status"] == "ok", surface.get("reason", "Ground BEV sizes differ."))
-    return surface
+    contexts = {}
+    for camera, view in surface["cameras"].items():
+        context = view["context"]
+        contexts[camera] = {
+            **context,
+            "coverage": dict(context["coverage"]),
+            "metric_footprint": view.get("anchored", {}),
+        }
+    return contexts
 
 
-def render_split(surface):
-    frames = surface["cameras"]
-    reference = frames["camera1"]["context"]
-    donor = frames["camera2"]["context"]
-    reference_quad = _ground_quad(frames["camera1"]["anchored"])
-    donor_quad = _ground_quad(frames["camera2"]["anchored"])
-    inverse = np.linalg.inv(_ground_homography(donor_quad, reference_quad))
-    sign = np.sign(inverse[2] @ [*reference_quad.mean(axis=0), 1.])
-    require(sign != 0, "Reference footprint lies on an alignment horizon.")
-    side = reference["size_px"][0]
-    normalise = context_normalisation(side)
-    transform = sign * (normalise @ inverse @ np.linalg.inv(normalise))
-    donor_layer = _warp_context(_decode_png(donor["png_base64"]),
-                                _decode_png(donor["coverage"]["png_base64"], alpha=True), transform, side)
+def uses_direct_ground_bev(observations, mapping):
+    floor = mapping.get("metric_ground", {}).get("reference", {})
+    return (mapping["canvas"].get("metric") and floor.get("width_mm") and floor.get("length_mm")
+            and all(info["size_px"] == info["fisheye_reference"]["raw_size"]
+                    for _, info, _, _ in observations.values()))
+
+
+def render_bev(player, observations, pair, saved, reconstruction, scenes):
+    # BEV rendering. The player needs the context around the ground plane,
+    # which maps straight from raw pixels. Reuse the Fixed BEV projection.
+    mapping = saved["result"]
+    if not uses_direct_ground_bev(observations, mapping):
+        return render_shared_bev(observations, pair, saved, reconstruction)
+    canvas = mapping["canvas"]
+    width, height = canvas["width_px"], canvas["height_px"]
+    require(2 <= min(width, height) and max(width, height) <= 16000 and width * height <= 24_000_000,
+            "Surface calculation has an invalid canvas size.")
+    reconstructed = reconstruction["cameras"] if reconstruction is not None else {}
+    if scenes is None:
+        scenes = measure("Fit calibrated scenes", calibrated_scenes, reconstructed, pair["cuboid"],
+                         mapping["matrices"], canvas.get("pixels_per_metre"))
+    contexts = {}
+    side = BEV_SIZE_PX
+    size = [side, side]
+    for number, camera in enumerate(CAMERAS, 1):
+        pixels, info, _, _ = observations[camera]
+        matrix = np.asarray(mapping["matrices"][f"H{number}_to_canvas"], float)
+        require(matrix.shape == (3, 3) and np.isfinite(matrix).all() and np.linalg.matrix_rank(matrix) == 3,
+                f"{camera}: invalid surface-point mapping.")
+        fit, saved_to_canvas, sign, transform = player.fixed_projection(camera, number, info, mapping)
+        maps = measure(f"Get fixed BEV maps · camera {number}", player.fixed_map,
+                       camera, number, info, mapping, transform=transform)
+        image = measure(f"Remap ground BEV · camera {number}", player.remap_fixed_camera, camera, pixels, maps)
+        coverage = player.ground_coverage.get(camera)
+        if coverage is None or coverage["map"] is not maps[0]:
+            # The map uses -1 for invalid source pixels. The mask and its
+            # optional Split PNG can be reused as long as this map is current.
+            coverage = {"map": maps[0], "mask": cv2.compare(maps[0], 0, cv2.CMP_GE)}
+            player.ground_coverage[camera] = coverage
+
+        camera_geometry = reconstructed.get(camera, {})
+        anchored = scenes.get(camera) or camera_geometry.get("anchored")
+        if anchored:
+            points = anchored["points"]
+            uv = np.asarray([point["pixel_uv"] for point in points], float).reshape(-1, 2)
+            metric_footprint = _anchored_canvas(anchored, saved_to_canvas, size, sign * matrix[2],
+                                               side / BEV_EXTENT_M, fit)
+            ground = metric_footprint["ground_points"]
+            xy = np.asarray([point["pixel_uv"] for point in ground]).reshape(-1, 2)
+            rays = np.column_stack((xy * (2 / side) - 1, np.ones(len(xy))))
+            context_ground = [dict(point, pixel_uv=uv.tolist())
+                              for point, uv in zip(ground, context_pixels(rays, side))]
+        else:
+            points = camera_geometry.get("points", pair["points"][camera])
+            reference = info["fisheye_reference"]
+            rectifier = MeiRectifier({camera: reference}, tuple(reference["output_size"]))
+            uv = np.asarray([point["pixel_uv"] for point in points], float).reshape(-1, 2)
+            if len(uv):
+                uv = rectifier.raw_to_perspective(camera, uv)
+            metric_footprint, context_ground = {}, []
+        rays = np.column_stack((uv, np.ones(len(uv)))) @ transform.T
+        mapped = [dict(point, pixel_uv=xy.tolist(), in_frame=True)
+                  for point, xy in zip(points, context_pixels(rays, side))
+                  if np.isfinite(xy).all() and np.all((0 <= xy) & (xy < side))]
+        contexts[camera] = {"size_px": size, "image": image, "coverage": coverage, "points": mapped,
+                            "saved_to_context": transform, "metric_footprint": metric_footprint,
+                            "anchored": {"ground_points": context_ground}}
+    return contexts
+
+
+def coverage_mask(context):
+    coverage = context["coverage"]
+    if "mask" not in coverage:
+        coverage["mask"] = _decode_png(coverage["png_base64"], alpha=True)
+    return coverage["mask"]
+
+
+def render_split(player, contexts):
+    reference = contexts["camera1"]
+    donor = contexts["camera2"]
+    reference_quad = _ground_quad(reference["metric_footprint"])
+    donor_quad = _ground_quad(donor["metric_footprint"])
+    with span("Compute split alignment matrix"):
+        inverse = np.linalg.inv(_ground_homography(donor_quad, reference_quad))
+        sign = np.sign(inverse[2] @ [*reference_quad.mean(axis=0), 1.])
+        require(sign != 0, "Reference footprint lies on an alignment horizon.")
+        side = reference["size_px"][0]
+        normalise = context_normalisation(side)
+        transform = sign * (normalise @ inverse @ np.linalg.inv(normalise))
+    donor_image = donor.get("image")
+    if donor_image is None:
+        with span("Decode split donor image and mask"):
+            donor_image = _decode_png(donor["png_base64"])
+            donor_mask = coverage_mask(donor)
+    else:
+        donor_mask = coverage_mask(donor)
+    donor_layer = measure("Warp split donor", _warp_context, donor_image, donor_mask, transform, side)
+    layers = {"Encode split donor PNG": donor_layer}
+    if "png_base64" not in reference:
+        layers["Encode split reference PNG"] = reference["image"]
+    coverage = reference["coverage"]
+    if "png_base64" not in coverage:
+        alpha = coverage["mask"]
+        mask = cv2.cvtColor(alpha, cv2.COLOR_GRAY2BGRA)
+        mask[:, :, 3] = alpha
+        layers["Encode split reference mask PNG"] = mask
+    encoded = player.encode_png_batch(layers, "Encode split PNG layers")
+    if "Encode split reference mask PNG" in encoded:
+        coverage["png_base64"] = encoded["Encode split reference mask PNG"]
+    reference_png = reference.get("png_base64") or encoded["Encode split reference PNG"]
     return {"size": reference["size_px"], "ground_points": reference["anchored"]["ground_points"],
-            "reference": reference["png_base64"], "reference_mask": reference["coverage"]["png_base64"],
-            "donor": png_base64(donor_layer)}
+            "reference": reference_png, "reference_mask": coverage["png_base64"],
+            "donor": encoded["Encode split donor PNG"]}
 
 
 def fixed_bev_maps(camera, reference, transform):
+    # Map construction. Trace each BEV output pixel back to its fisheye
+    # source pixel. Return the two coordinate arrays consumed by cv2.remap.
+    label = f"camera {CAMERAS.index(camera) + 1}"
     side = BEV_SIZE_PX
     width, height = reference["raw_size"]
     rectifier = MeiRectifier({camera: reference}, tuple(reference["output_size"]))
-    inverse = np.linalg.solve(np.asarray(reference["K_rect"]), np.linalg.inv(transform))
+    with span(f"Solve fixed BEV inverse projection · {label}"):
+        inverse = np.linalg.solve(np.asarray(reference["K_rect"]), np.linalg.inv(transform))
+        intrinsic, distortion, xi, _, rotation = rectifier._camera(camera)
+        k1, k2, p1, p2 = distortion
+        turning_points = np.roots([5 * k2, 3 * k1, 1.])
+        positive = turning_points[np.isreal(turning_points) & (turning_points.real > 0)].real
+        turning_radius = positive.min() if positive.size else None
+        rotate = not np.array_equal(rotation, np.eye(3))
+
+    # The square-radius projection has only side + 1 distinct radii. Tabulate
+    # their angle factors once so every tile can reuse the trigonometry.
     axis = np.arange(side)
-    maps = np.empty((2, side, side), np.float32)
-    for start in range(0, side, 128):
+    coordinates = (axis - side / 2) / (side / 4)
+    radius_indices = np.abs(2 * axis - side)
+    radius = np.arange(side + 1) / (side / 2)
+    angle = np.where(radius <= 1, np.arctan(radius), np.pi / 4 + (radius - 1) * (3 * np.pi / 4))
+    ray_scale = np.divide(np.sin(angle), radius, out=np.zeros_like(radius), where=radius > 0)
+    ray_depth = np.cos(angle)
+    maps = np.full((2, side, side), -1, dtype=np.float32)
+    # The first output row and column are outside the valid context.
+    for start in range(1, side, 128):
         rows = slice(start, start + 128)
-        x, y = np.meshgrid(axis, axis[rows])
-        pixels = np.column_stack((x.ravel(), y.ravel()))
-        raw = rectifier.rectified_rays_to_raw(camera, context_rays(pixels, side) @ inverse.T)
-        valid = (np.isfinite(raw).all(axis=1) & (pixels > 0).all(axis=1)
-                 & (raw[:, 0] >= 0) & (raw[:, 0] <= width - 1)
-                 & (raw[:, 1] >= 0) & (raw[:, 1] <= height - 1))
-        raw[~valid] = -1
-        maps[:, rows] = raw.T.reshape(2, *x.shape)
+        with span(f"Build fixed BEV pixel grid and rays · {label}"):
+            radii = np.maximum(radius_indices[rows, None], radius_indices[None, 1:])
+            factor = ray_scale[radii]
+            rays = np.empty((*radii.shape, 3))
+            rays[:, :, 0] = coordinates[None, 1:] * factor
+            rays[:, :, 1] = coordinates[rows, None] * factor
+            rays[:, :, 2] = ray_depth[radii]
+            rays = rays.reshape(-1, 1, 3)
+        # Ray matrix multiply loop. The tile timing covers only this multiply.
+        # The following stages time lens projection and masking separately.
+        with span(f"Multiply fixed BEV ray matrix · {label}"):
+            projected = cv2.transform(rays, inverse)
+        with span(f"Project fixed BEV rays to fisheye · {label}"):
+            if rotate:
+                projected = cv2.transform(projected, rotation.T)
+            ray_x, ray_y, ray_z = projected.reshape(-1, 3).T
+            radial_sq = ray_x * ray_x + ray_y * ray_y
+            norm = np.sqrt(radial_sq + ray_z * ray_z)
+            denominator = ray_z + xi * norm
+            valid = denominator > 1e-12
+            if xi > 1:
+                valid &= xi * ray_z + norm >= 0
+            if turning_radius is not None:
+                valid &= radial_sq < turning_radius * denominator ** 2
+            # Reuse the validity denominator for Mei projection. The shared
+            # point projector would recompute norms and the lens turning radius.
+            denominator[~valid] = np.nan
+            x, y = ray_x / denominator, ray_y / denominator
+            r2 = x * x + y * y
+            radial = 1 + k1 * r2 + k2 * r2 * r2
+            xd = x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
+            yd = y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
+            u = intrinsic[0, 0] * xd + intrinsic[0, 1] * yd + intrinsic[0, 2]
+            v = intrinsic[1, 1] * yd + intrinsic[1, 2]
+        with span(f"Mask and store fixed BEV coordinates · {label}"):
+            inside = (u >= 0) & (u <= width - 1) & (v >= 0) & (v <= height - 1)
+            maps[0, rows, 1:] = np.where(inside, u, -1).reshape(radii.shape)
+            maps[1, rows, 1:] = np.where(inside, v, -1).reshape(radii.shape)
     return maps[0], maps[1]
+
+
+def fixed_remap_bounds(map_x):
+    valid = map_x >= 0
+    rows = np.flatnonzero(valid.any(axis=1))
+    cols = np.flatnonzero(valid.any(axis=0))
+    if rows.size:
+        return slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1)
+    return None
 
 
 def fixed_lens(info):
@@ -251,26 +518,68 @@ def predicted_keypoints(points, visibility, size, transform=None):
     return pack_keypoints(uv, np.ones(len(uv)), size)
 
 
-def render_perspective(pixels, reference, saved, camera, uv, visibility, inferred):
-    labeled = visibility > 0
-    points = [{"id": point_id} for point_id, keep in zip(POINT_LABELS, labeled) if keep]
-    mapping = saved["result"]
-    camera_number = CAMERAS.index(camera) + 1
-    wide = wide_camera_preview(
-        pixels, reference, uv[labeled, :2], points, mapping["matrices"][f"H{camera_number}_to_canvas"],
-        mapping["canvas"], extent_m=BEV_EXTENT_M, view="perspective_full",
-    )["wide_perspective"]
-    wide_uv = uv @ np.asarray(wide["saved_to_wide"]).T
-    keypoints = pack_keypoints(wide_uv[:, :2] / wide_uv[:, 2:3], visibility, wide["size_px"])
-    predictions = predicted_keypoints(inferred, visibility, wide["size_px"], wide["saved_to_wide"])
-    return wide["png_base64"], keypoints, predictions
+def wide_perspective_maps(camera, reference, size):
+    # Wide intrinsics have zero skew. Reuse the X and Y ray components, and
+    # process row blocks to bound memory while applying the shared Mei model.
+    width, height = size
+    rectifier = MeiRectifier({camera: reference}, size)
+    K, D, xi, K_rect, R_rect = rectifier._camera(camera)
+    inverse = np.linalg.inv(K_rect)
+    x = np.arange(width) * inverse[0, 0] + inverse[0, 2]
+    y = np.arange(height) * inverse[1, 1] + inverse[1, 2]
+    mx = np.empty((height, width), dtype=np.float32)
+    my = np.empty_like(mx)
+    for start in range(0, height, 128):
+        rows = slice(start, start + 128)
+        rays = np.empty((len(y[rows]), width, 3))
+        rays[:, :, 0] = x
+        rays[:, :, 1] = y[rows, None]
+        rays[:, :, 2] = 1.
+        directions = cv2.transform(rays, R_rect.T).reshape(-1, 3)
+        raw = rectifier._mei_project(directions, K, D, xi).reshape(rays.shape[:2] + (2,))
+        mx[rows], my[rows] = raw[:, :, 0], raw[:, :, 1]
+    return mx, my
+
+
+def render_perspective(pixels, reference, camera, uv, visibility, inferred, cache):
+    # Match the shared wide preview's focal length, including its adjustment
+    # to keep the observed corners inside the 2560 x 1440 output.
+    width, height = size = (2560, 1440)
+    inverse_saved_K = np.linalg.inv(np.asarray(reference["K_rect"], float))
+    focal = width / (2 * math.tan(math.radians(80))) * math.sqrt(6 / BEV_EXTENT_M)
+    observed = uv[visibility > 0]
+    rays = observed @ inverse_saved_K.T
+    frame_fraction = np.max(np.abs(rays[:, :2]) / [width / 2 - 2, height / 2 - 2], initial=0.)
+    if frame_fraction > 0:
+        focal = min(focal, 1 / frame_fraction)
+    intrinsic = np.array([[focal, 0, width / 2], [0, focal, height / 2], [0, 0, 1.]])
+    conversion = intrinsic @ inverse_saved_K
+    number = CAMERAS.index(camera) + 1
+    raw_height, raw_width = pixels.shape[:2]
+    key = json_bytes([*(reference.get(name) for name in ("K", "D", "xi", "R_rect")),
+                      intrinsic.tolist(), pixels.shape[:2]])
+    entry = cache.get(camera)
+    if entry is None or entry[0] != key:
+        with span(f"Build wide perspective maps · camera {number}"):
+            wide_reference = {**reference, "K_rect": intrinsic.tolist(), "output_size": size}
+            mx, my = wide_perspective_maps(camera, wide_reference, size)
+            invalid = ~(np.isfinite(mx) & np.isfinite(my) & (mx >= 0) & (mx <= raw_width - 1)
+                        & (my >= 0) & (my <= raw_height - 1))
+            entry = cache[camera] = key, mx, my, invalid
+    _, mx, my, invalid = entry
+    image = measure(f"Remap wide perspective · camera {number}", cv2.remap,
+                    pixels, mx, my, cv2.INTER_LINEAR)
+    image[invalid] = 0
+    wide_uv = uv @ conversion.T
+    keypoints = pack_keypoints(wide_uv[:, :2] / wide_uv[:, 2:3], visibility, size)
+    predictions = predicted_keypoints(inferred, visibility, size, conversion)
+    return image, keypoints, predictions
 
 
 def bev_keypoints(context, uv, visibility):
     size = context["size_px"]
     rays = uv @ np.asarray(context["saved_to_context"]).T
-    coverage = _decode_png(context["coverage"]["png_base64"], alpha=True)
-    return pack_keypoints(context_pixels(rays, size[0]), visibility, size, coverage)
+    return pack_keypoints(context_pixels(rays, size[0]), visibility, size, coverage_mask(context))
 
 
 class VideoStore(PinPointStore):
@@ -289,7 +598,7 @@ class VideoStore(PinPointStore):
 class Playback:
     def __init__(self):
         self.sources = SourceFiles()
-        self.store = PinPointStore(SimpleNamespace(project_root=SOURCE))
+        self.store = PlaybackSourceStore(self.sources)
         self.pairs = json.loads(relative_file(ROOT, EXPORT).read_bytes())["pairs"]
         require(bool(self.pairs), "The Pin Point export contains no frame pairs.")
         self.cameras = {c: parse_camera(c, len(self.pairs)) for c in CAMERAS}
@@ -307,7 +616,10 @@ class Playback:
                     "Both camera videos must have the same frame rate.")
             self.captures = stack.pop_all()
         self.lock = Lock()
+        self.encoders = ThreadPoolExecutor(max_workers=len(CAMERAS))
         self.fixed_maps = {}
+        self.wide_maps = {}
+        self.ground_coverage = {}
 
     def __enter__(self):
         return self
@@ -318,23 +630,26 @@ class Playback:
     def close(self):
         with self.lock:
             self.captures.close()
+            self.encoders.shutdown()
 
     def metadata(self):
         return {"fps": self.fps, "frames": len(self.pairs),
                 "keypoints": list(POINT_LABELS.values()), "skeleton": ANNOTATION_EDGES}
 
     def check(self):
-        for index, pair in enumerate(self.pairs):
-            self.read_pair(index, pair)
-            geometry(self.sources, self.store, pair)
+        for index in range(len(self.pairs)):
+            self.verified_inputs(index, ("fixed",))
 
     def read_pair(self, index, pair):
         observations = {}
-        for camera, (_, labels) in self.cameras.items():
+        for number, (camera, (_, labels)) in enumerate(self.cameras.items(), 1):
+            label = f"camera {number}"
             image, annotation = labels[index]
-            pixels = self.readers[camera].read(index)
+            pixels = measure(f"Read video frame · {label}", self.readers[camera].read, index)
             info = verified_frame(self.sources, pixels, pair, camera, image)
-            observations[camera] = (pixels, info, annotation, self.keypoints(index, camera, annotation, info))
+            keypoints = measure(f"Validate COCO keypoints · {label}",
+                                self.keypoints, index, camera, annotation, info)
+            observations[camera] = (pixels, info, annotation, keypoints)
         return observations
 
     def keypoints(self, index, camera, annotation, info):
@@ -353,20 +668,49 @@ class Playback:
         require(mode in DISPLAY_MODES, "Unknown playback view.")
         require(not record or mode != "fixed", "Fixed BEV preview does not record.")
         views = dict.fromkeys((mode, *RECORDING_VIEWS)) if record else (mode,)
+        trace = CURRENT_TRACE.get()
+        queued = perf_counter() if trace is not None else None
         with self.lock:
             start = perf_counter()
-            frame = self.render_frame(index, views)
+            if trace is not None:
+                trace.add("Wait for playback lock", (start - queued) * 1000)
+            with profile_functions():
+                frame = self.render_frame(index, views)
             frame["processing_ms"] = (perf_counter() - start) * 1000
             return frame
 
     def verified_inputs(self, index, views):
         pair = self.pairs[index]
-        observations = self.read_pair(index, pair)
-        saved = geometry(self.sources, self.store, pair) if tuple(views) != ("raw",) else None
+        with self.sources.frame_snapshot():
+            observations = self.read_pair(index, pair)
+            saved = (measure("Validate saved geometry", geometry, self.sources, self.store, pair)
+                     if tuple(views) != ("raw",) else None)
         return observations, saved
 
-    def display_payload(self, index, mode):
-        return json_bytes(self.frame(index, mode))
+    def display_payload(self, index, mode, *, record=False):
+        frame = self.frame(index, mode, record=record)
+        return measure("Serialize response JSON", json_bytes, frame)
+
+    def encode_camera_pngs(self, images, stage):
+        labels = {camera: f"{stage} · camera {CAMERAS.index(camera) + 1}" for camera in images}
+        encoded = self.encode_png_batch({labels[camera]: pixels for camera, pixels in images.items()},
+                                        f"{stage} · pair")
+        return {camera: encoded[label] for camera, label in labels.items()}
+
+    def encode_png_batch(self, images, stage):
+        trace = CURRENT_TRACE.get()
+        with span(stage):
+            # cProfile observes the current thread. A single encode also
+            # needs no worker dispatch.
+            if len(images) == 1 or (trace is not None and trace.source is not None):
+                return {label: measure(label, png_base64, pixels) for label, pixels in images.items()}
+            if trace is None:
+                return dict(zip(images, self.encoders.map(png_base64, images.values())))
+            encoded = {}
+            for label, (png, ms) in zip(images, self.encoders.map(timed_png, images.values())):
+                trace.add(label, ms)
+                encoded[label] = png
+            return encoded
 
     def render_frame(self, index, views):
         observations, saved = self.verified_inputs(index, views)
@@ -375,13 +719,14 @@ class Playback:
                  "homography": (export.get("homography_reference") or {}).get("run_id", "Unassigned"),
                  "annotations": {}, "views": {view: {} for view in views}, "projected_keypoints": {},
                  "predicted_keypoints": {}}
-        for camera, (pixels, info, annotation, _) in observations.items():
+        for camera, (_, info, annotation, _) in observations.items():
             frame["annotations"][camera] = {
                 "filename": info["filename"], "keypoints": annotation["keypoints"],
                 "num_keypoints": annotation["num_keypoints"],
             }
-            if "raw" in views:
-                frame["views"]["raw"][camera] = png_base64(pixels)
+        if "raw" in views:
+            originals = {camera: data[0] for camera, data in observations.items()}
+            frame["views"]["raw"] = self.encode_camera_pngs(originals, "Encode fisheye PNG")
         if tuple(views) == ("raw",):
             return frame
 
@@ -389,12 +734,23 @@ class Playback:
             frame["views"]["fixed"] = self.render_fixed_bev(observations, saved["result"])
             return frame
 
-        pair, coordinates = self.project_annotations(index, {c: data[3] for c, data in observations.items()})
-        reconstruction = reconstruction_preview(pair)
-        self.render_views(frame, observations, pair, coordinates, saved, reconstruction)
+        pair, coordinates = measure("Project annotations", self.project_annotations, index,
+                                    {c: data[3] for c, data in observations.items()})
+        # Container pose fitting. The shared metric fit can use the rectified
+        # observations directly. Keep the independent fits for fallback views.
+        mapping = saved["result"]
+        ground = "bev" in views or "split" in views
+        scenes = None
+        if not ground or uses_direct_ground_bev(observations, mapping):
+            scenes = calibrated_pose(pair, mapping)
+        reconstruction = None
+        if not scenes or any(not scenes.get(camera) for camera in CAMERAS):
+            reconstruction = measure("Fit container pose", pose_reconstruction, pair)
+        self.render_views(frame, observations, pair, coordinates, saved, reconstruction, scenes=scenes)
         return frame
 
-    def fixed_map(self, camera, number, info, mapping):
+    @staticmethod
+    def fixed_projection(camera, number, info, mapping):
         canvas = mapping["canvas"]
         floor = mapping.get("metric_ground", {}).get("reference", {})
         require(canvas.get("metric") and floor.get("width_mm") and floor.get("length_mm"),
@@ -409,21 +765,43 @@ class Playback:
         matrix = np.asarray(mapping["matrices"][f"H{number}_to_canvas"], float)
         sign = _ground_sign(matrix, canvas, anchor)
         require(sign is not None, f"{camera}: invalid ground reference.")
-        transform = sign * (context_normalisation(side) @ (fit @ matrix))
+        saved_to_canvas = fit @ matrix
+        transform = sign * (context_normalisation(side) @ saved_to_canvas)
+        return fit, saved_to_canvas, sign, transform
+
+    def fixed_map(self, camera, number, info, mapping, *, transform=None):
+        if transform is None:
+            _, _, _, transform = self.fixed_projection(camera, number, info, mapping)
+        reference = info["fisheye_reference"]
+        # Map construction runs when this camera has no cached entry or its
+        # effective transform or lens parameters have changed.
         key = fixed_lens(info), transform.tolist()
         entry = self.fixed_maps.get(camera)
         if entry is None or entry[0] != key:
-            entry = key, fixed_bev_maps(camera, reference, transform)
+            maps = measure(f"Build fixed BEV maps · camera {number}", fixed_bev_maps, camera, reference, transform)
+            entry = key, maps, fixed_remap_bounds(maps[0])
             self.fixed_maps[camera] = entry
         return entry[1]
 
+    def remap_fixed_camera(self, camera, pixels, maps):
+        # Keep regions of the canvas with no source pixels black. Limiting
+        # OpenCV to the cached bounds avoids sampling the empty outer strips.
+        bounds = self.fixed_maps[camera][2]
+        warped = np.zeros((*maps[0].shape, *pixels.shape[2:]), dtype=pixels.dtype)
+        if bounds is not None:
+            cv2.remap(pixels, maps[0][bounds], maps[1][bounds], cv2.INTER_LINEAR, dst=warped[bounds])
+        return warped
+
     def render_fixed_bev(self, observations, mapping):
+        # Remapping both cameras. Each cv2.remap samples one frame using its
+        # cached maps. Encode the camera outputs after the remap loop.
         images = {}
         for number, camera in enumerate(CAMERAS, 1):
             pixels, info, _, _ = observations[camera]
-            maps = self.fixed_map(camera, number, info, mapping)
-            images[camera] = png_base64(cv2.remap(pixels, *maps, cv2.INTER_LINEAR))
-        return images
+            maps = measure(f"Get fixed BEV maps · camera {number}", self.fixed_map, camera, number, info, mapping)
+            images[camera] = measure(f"Remap fixed BEV · camera {number}",
+                                     self.remap_fixed_camera, camera, pixels, maps)
+        return self.encode_camera_pngs(images, "Encode fixed BEV PNG")
 
     def prepare_fixed_bev(self):
         first = self.pairs[0]
@@ -434,9 +812,9 @@ class Playback:
                     and all(fixed_lens(pair["images"][camera]) == fixed_lens(first["images"][camera])
                             for camera in CAMERAS),
                     "Native Fixed BEV requires the same calibration and ground mapping for every pair.")
-        mapping = geometry(self.sources, self.store, first)["result"]
-        maps = tuple(cv2.convertMaps(*self.fixed_map(camera, number, first["images"][camera], mapping),
-                                     cv2.CV_16SC2)
+        mapping = measure("Validate saved geometry", geometry, self.sources, self.store, first)["result"]
+        maps = tuple(measure(f"Convert fixed BEV maps · camera {number}", cv2.convertMaps,
+                             *self.fixed_map(camera, number, first["images"][camera], mapping), cv2.CV_16SC2)
                      for number, camera in enumerate(CAMERAS, 1))
         self.fixed_maps.clear()
         return maps
@@ -468,34 +846,42 @@ class Playback:
 
         return pair, coordinates
 
-    def render_views(self, frame, observations, pair, coordinates, saved, reconstruction):
+    def render_views(self, frame, observations, pair, coordinates, saved, reconstruction, *, scenes=None):
         views = frame["views"]
         if "perspective" in views:
             mapping = saved["result"]
-            scenes = calibrated_scenes(reconstruction["cameras"], pair["cuboid"], mapping["matrices"],
-                                       mapping["canvas"].get("pixels_per_metre"))
-            images = frame["views"]["perspective"]
+            if scenes is None:
+                scenes = measure("Fit calibrated scenes", calibrated_scenes, reconstruction["cameras"],
+                                 pair["cuboid"], mapping["matrices"], mapping["canvas"].get("pixels_per_metre"))
+            images = {}
             projected = frame["projected_keypoints"]["perspective"] = {}
             predicted = frame["predicted_keypoints"]["perspective"] = {}
             for camera, (pixels, info, _, _) in observations.items():
                 uv, visibility = coordinates[camera]
                 anchored = scenes.get(camera) or reconstruction["cameras"][camera]["anchored"]
-                images[camera], projected[camera], predicted[camera] = render_perspective(
-                    pixels, info["fisheye_reference"], saved, camera, uv, visibility, anchored["points"],
+                number = CAMERAS.index(camera) + 1
+                images[camera], projected[camera], predicted[camera] = measure(
+                    f"Render wide perspective · camera {number}", render_perspective,
+                    pixels, info["fisheye_reference"], camera, uv, visibility, anchored["points"], self.wide_maps,
                 )
+            frame["views"]["perspective"] = self.encode_camera_pngs(images, "Encode wide perspective PNG")
         if "bev" in views or "split" in views:
-            frame_store = VideoStore({info["path"]: encode_png(pixels)
-                                      for pixels, info, _, _ in observations.values()})
-            bev = render_bev(frame_store, pair, saved, reconstruction)
+            bev = measure("Render ground BEV", render_bev, self, observations, pair, saved, reconstruction, scenes)
         if "bev" in views:
             images = frame["views"]["bev"]
             projected = frame["projected_keypoints"]["bev"] = {}
             predicted = frame["predicted_keypoints"]["bev"] = {}
-            for camera, view in bev["cameras"].items():
+            pending = {camera: context["image"] for camera, context in bev.items() if "png_base64" not in context}
+            if pending:
+                encoded = self.encode_camera_pngs(pending, "Encode ground BEV PNG")
+                for camera, png in encoded.items():
+                    bev[camera]["png_base64"] = png
+            for camera, context in bev.items():
                 uv, visibility = coordinates[camera]
-                context = view["context"]
+                number = CAMERAS.index(camera) + 1
                 images[camera] = context["png_base64"]
-                projected[camera] = bev_keypoints(context, uv, visibility)
+                projected[camera] = measure(f"Project ground BEV keypoints · camera {number}",
+                                            bev_keypoints, context, uv, visibility)
                 predicted[camera] = predicted_keypoints(context["points"], visibility, context["size_px"])
         if "split" in views:
-            frame["views"]["split"] = render_split(bev)
+            frame["views"]["split"] = render_split(self, bev)

@@ -222,6 +222,8 @@ int run(const Options& options) {
             }
             const auto& [first, second] = *pair;
             const auto begin = Clock::now();
+            // Remapping both cameras. BevMap::render writes into each half
+            // of the same output buffer used throughout replay.
             setup.cameras[0].render(first.pixels, views[0]);
             setup.cameras[1].render(second.pixels, views[1]);
             const auto renderReady = Clock::now();

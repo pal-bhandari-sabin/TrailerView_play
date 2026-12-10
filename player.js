@@ -365,6 +365,7 @@ async function initialize() {
   const response = await fetch('api/sequence', { cache: 'no-store' });
   if (!response.ok) throw new Error('Could not read the playback inputs. Check the launcher.');
   manifest = await response.json();
+  if (manifest.debug) initializeFrameDebug(manifest.debug, manifest.fps);
   if (manifest.save) recordingClient = crypto.randomUUID();
   byId('timeline').max = manifest.frames - 1;
   showStatus('Select a view and press Play.');

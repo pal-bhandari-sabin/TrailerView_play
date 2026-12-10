@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="app-shell.css">
   <link rel="stylesheet" href="player.css">
   <script src="synthetic-blend.js" defer></script>
+  <script src="debug_panel.js" defer></script>
   <script src="player.js" defer></script>
 </head>
 <body>
@@ -41,6 +42,7 @@
         <output id="position" for="timeline">Frame —</output>
       </div>
       <output id="timing" aria-label="Frame processing time"></output>
+      <a id="debug-link" href="#debug-panel" hidden>Timing debug</a>
       <p id="status" role="status">Loading playback…</p>
       <div id="cameras" class="camera-grid" hidden>
         <section class="app-view">
@@ -63,6 +65,37 @@
       <details id="details" hidden>
         <summary>Frame and geometry details</summary>
         <dl id="metadata"></dl>
+      </details>
+      <details id="debug-panel" hidden>
+        <summary>Frame timing debug</summary>
+        <p id="debug-status" role="status">Play or step a frame to collect timings.</p>
+        <div id="debug-content" hidden>
+          <div class="debug-controls">
+            <label>Sample <select id="debug-sample" aria-label="Timing sample"></select></label>
+            <label id="debug-kind-control" hidden>Measure
+              <select id="debug-kind">
+                <option value="stages">Frame stages</option>
+                <option value="functions">Function timings</option>
+              </select>
+            </label>
+            <label>Track <select id="debug-track"></select></label>
+          </div>
+          <div class="debug-trend">
+            <div class="debug-axis" aria-hidden="true"><span id="debug-scale"></span><span>0 ms</span></div>
+            <div id="debug-history" class="debug-history" role="group" aria-label="Timing history by frame"></div>
+          </div>
+          <p id="debug-threshold" class="debug-caption"></p>
+          <div class="debug-table-wrap">
+            <table class="debug-table">
+              <caption id="debug-table-title">Stage timings for the selected frame pair</caption>
+              <thead>
+                <tr><th scope="col">Operation</th><th scope="col">Total ms</th>
+                  <th scope="col" id="debug-detail-column">Max call ms</th><th scope="col">Calls</th></tr>
+              </thead>
+              <tbody id="debug-rows"></tbody>
+            </table>
+          </div>
+        </div>
       </details>
     </section>
   </main>
