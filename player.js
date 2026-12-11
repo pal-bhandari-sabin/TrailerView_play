@@ -5,14 +5,21 @@ const cameras = ['camera1', 'camera2'];
 const modes = Array.from(document.querySelectorAll('[data-mode]'));
 const cameraColors = { camera1: '#75ccf6', camera2: '#e78bcf' };
 const recordingViews = ['perspective', 'bev', 'split'];
-let manifest, playing = false, timer, index = 0, mode = 'raw', renderId = 0, started = false, shown;
+const viewName = view => modes.find(button => button.dataset.mode === view).textContent;
+let manifest, playing = false, timer, index = 0, mode = 'raw', renderId = 0, shown;
 let recording = Promise.resolve(), recordingClient, recordingNumber = 0, lastRecordedIndex;
-let playbackVersion = 0, loading = Promise.resolve();
+let playbackVersion = 0, loading = Promise.resolve(), requestedFrame;
 
 function showStatus(message, error = false) {
   const status = byId('status');
   status.textContent = message;
   status.toggleAttribute('data-error', error);
+}
+
+function syncModeControls(currentMode) {
+  modes.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === currentMode)));
+  byId('pin-control').hidden = currentMode === 'split' || currentMode === 'fixed';
+  byId('prediction-control').hidden = currentMode !== 'perspective' && currentMode !== 'bev';
 }
 
 
@@ -29,6 +36,10 @@ function decodeView(frame, view) {
 
 function loadFrame(frameIndex, view, record) {
   const version = playbackVersion;
+  if (requestedFrame?.version === version && requestedFrame.frameIndex === frameIndex &&
+      requestedFrame.view === view && requestedFrame.record === record) {
+    return requestedFrame.operation;
+  }
   const operation = loading.then(async () => {
     if (version !== playbackVersion) return null;
     const start = performance.now();
@@ -44,8 +55,12 @@ function loadFrame(frameIndex, view, record) {
     const images = await decodeView(frame, view);
     return {frame, images, view, record, readyMs: performance.now() - start};
   });
-  // Scrubbing or changing views can supersede queued work while a render is in progress.
-  loading = operation.catch(() => {});
+  // Keep one in-flight request and skip queued work superseded by a seek or view change.
+  const request = {version, frameIndex, view, record, operation};
+  requestedFrame = request;
+  loading = operation.catch(() => {}).then(() => {
+    if (requestedFrame === request) requestedFrame = undefined;
+  });
   return operation;
 }
 
@@ -228,10 +243,14 @@ function showDetails(frame) {
   }
 }
 
-function stop() {
-  playing = false;
+function cancelAdvance() {
   playbackVersion += 1;
   clearTimeout(timer);
+}
+
+function stop({finishPreview = false} = {}) {
+  playing = false;
+  if (!finishPreview) cancelAdvance();
   byId('play').textContent = 'Play';
 }
 
@@ -243,7 +262,7 @@ async function showFrame(pending) {
   try {
     let result = shown;
     if (result?.frame.index !== frameIndex || result?.view !== currentMode || (record && !result.record)) {
-      showStatus('Processing frame ' + frameIndex + ' from video…');
+      showStatus(`Loading ${viewName(currentMode)} · Frame ${frameIndex}…`);
       if (pending) {
         const next = await pending;
         if (next.error) throw next.error;
@@ -253,15 +272,12 @@ async function showFrame(pending) {
       }
     }
     if (!result || request !== renderId) return false;
-    shown = result;
     const {frame, images} = result;
     const split = currentMode === 'split';
     byId('cameras').hidden = split;
     byId('split-view').hidden = !split;
     const showPins = byId('pins').checked;
     const showPredictions = byId('predictions').checked;
-    byId('pin-control').hidden = split || currentMode === 'fixed';
-    byId('prediction-control').hidden = !frame.predicted_keypoints?.[currentMode];
     if (split) {
       drawSplit(byId('split'), frame, images);
     } else {
@@ -270,7 +286,8 @@ async function showFrame(pending) {
         byId(camera + '-file').textContent = frame.annotations[camera].filename;
       });
     }
-    modes.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === currentMode)));
+    shown = result;
+    byId('prediction-control').hidden = !frame.predicted_keypoints?.[currentMode];
     byId('timeline').value = frame.index;
     byId('timeline').setAttribute('aria-valuetext', 'Frame ' + frame.index);
     byId('position').textContent = 'Frame ' + frame.index + ' / ' + (manifest.frames - 1) +
@@ -298,7 +315,6 @@ async function showFrame(pending) {
     return false;
   }
 }
-
 
 function scheduleAdvance() {
   // Process at most one upcoming pair while the current pair is displayed.
@@ -337,26 +353,47 @@ function scheduleLatest(startIndex, startTime) {
   }, Math.max(0, due - performance.now()));
 }
 
-async function togglePlayback() {
-  if (playing) {
-    stop();
-    renderId += 1;
-    if (shown) index = shown.frame.index;
-    return;
-  }
-  playing = true;
-  started = true;
-  byId('play').textContent = 'Pause';
-  if (index === manifest.frames - 1) index = 0;
-  if (await showFrame() && playing) {
+async function showAndContinue() {
+  const version = playbackVersion;
+  if (await showFrame() && playing && version === playbackVersion) {
     if (byId('latest').checked && !manifest.save) scheduleLatest(index, performance.now());
     else scheduleAdvance();
   }
 }
 
+function togglePlayback() {
+  if (playing) {
+    // A newly selected view can finish drawing while the playhead is paused.
+    const finishPreview = !manifest.save && shown?.view !== mode;
+    stop({finishPreview});
+    if (finishPreview) return;
+    renderId += 1;
+    if (shown) index = shown.frame.index;
+    showStatus(shown && shown.view !== mode ? `Paused · Showing ${viewName(shown.view)}` : '');
+    return;
+  }
+  playing = true;
+  byId('play').textContent = 'Pause';
+  if (index === manifest.frames - 1) index = 0;
+  void showAndContinue();
+}
+
+function selectMode(nextMode) {
+  if (nextMode !== mode) {
+    // When playback is advancing, compare views on the frame the user can see.
+    if (playing && shown) index = shown.frame.index;
+    if (manifest.save) stop();
+    else cancelAdvance();
+    mode = nextMode;
+    syncModeControls(mode);
+  } else if (playing) {
+    return;
+  }
+  void showAndContinue();
+}
+
 function seek(frame) {
   stop();
-  started = true;
   index = Math.max(0, Math.min(frame, manifest.frames - 1));
   void showFrame();
 }
@@ -368,7 +405,7 @@ async function initialize() {
   if (manifest.debug) initializeFrameDebug(manifest.debug, manifest.fps);
   if (manifest.save) recordingClient = crypto.randomUUID();
   byId('timeline').max = manifest.frames - 1;
-  showStatus('Select a view and press Play.');
+  showStatus('Choose a view to preview, or press Play.');
   byId('next').disabled = manifest.frames < 2;
   byId('play').disabled = byId('timeline').disabled = byId('pins').disabled = false;
   byId('predictions').disabled = false;
@@ -380,24 +417,14 @@ async function initialize() {
       return;
     }
     button.disabled = false;
-    button.addEventListener('click', () => {
-      stop();
-      mode = button.dataset.mode;
-      if (started) {
-        void showFrame();
-      } else {
-        modes.forEach(option => option.setAttribute('aria-pressed', String(option === button)));
-        byId('pin-control').hidden = mode === 'split' || mode === 'fixed';
-        byId('prediction-control').hidden = mode !== 'perspective' && mode !== 'bev';
-      }
-    });
+    button.addEventListener('click', () => selectMode(button.dataset.mode));
   });
   byId('play').addEventListener('click', togglePlayback);
   byId('previous').addEventListener('click', () => seek(index - 1));
   byId('next').addEventListener('click', () => seek(index + 1));
   byId('timeline').addEventListener('input', event => seek(Number(event.target.value)));
-  byId('pins').addEventListener('change', () => { if (started) seek(index); });
-  byId('predictions').addEventListener('change', () => { if (started) seek(index); });
+  byId('pins').addEventListener('change', () => { if (shown?.view === mode && shown.frame.index === index) seek(index); });
+  byId('predictions').addEventListener('change', () => { if (shown?.view === mode && shown.frame.index === index) seek(index); });
   byId('latest').addEventListener('change', () => { if (playing) seek(index); });
 }
 

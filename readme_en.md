@@ -1,6 +1,6 @@
 # TrailerView Play
 
-TrailerView Play reads two synchronized MP4s and their COCO JSON files. The Run screen offers Original fisheye, Perspective, Ground BEV, and Container Split.
+TrailerView Play reads two synchronized MP4s and their COCO JSON files. Synchronized camera playback offers Original fisheye, Perspective, Ground BEV, Fixed BEV preview, and Container split.
 
 ## Current playback measurements
 
@@ -52,7 +52,7 @@ python3 run.py
 
 Open the localhost URL printed in the terminal. Run `python3 run.py --check` to verify both videos, their label files, and the assigned geometry. A fresh run reads edits to JSON files.
 
-Choose a view, then press **Play**. The browser holds the displayed frame pair and prepares at most one upcoming pair in memory. You can pause, step, or scrub to a specific frame. The timing readout shows server processing time and the time from requesting the pair until its images are decoded in the browser.
+Click a view to preview the current frame pair, or press **Play** to start playback. You can pause, step, or scrub to a specific frame. In preview mode, playback continues when you switch views. The timing readout shows server processing time and the time from requesting the pair until its images are decoded in the browser.
 
 ### Find bottlenecks with timing debug
 

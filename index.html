@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Run · TrailerView Play</title>
+  <title>Camera Playback · TrailerView Play</title>
   <link rel="stylesheet" href="app-shell.css">
   <link rel="stylesheet" href="player.css">
   <script src="synthetic-blend.js" defer></script>
@@ -11,39 +11,44 @@
   <script src="player.js" defer></script>
 </head>
 <body>
-  <header class="app-header">
-    <a class="app-brand" href="./">TRAILERVIEW <span>Playback</span></a>
-    <nav class="app-nav" aria-label="Workspace"><a href="./" aria-current="page">Run</a></nav>
-  </header>
   <main class="app-main">
-    <div class="app-page-heading"><div><h1>Run</h1></div></div>
-    <section class="app-section" aria-label="Synchronized camera playback">
-      <div id="controls" class="controls">
-        <div class="modes" role="group" aria-label="View">
-          <button type="button" data-mode="raw" aria-pressed="true" disabled>Original fisheye</button>
-          <button type="button" data-mode="perspective" aria-pressed="false" disabled>Perspective</button>
-          <button type="button" data-mode="bev" aria-pressed="false" disabled>Ground BEV</button>
-          <button type="button" data-mode="fixed" aria-pressed="false" disabled>Fixed BEV preview</button>
-          <button type="button" data-mode="split" aria-pressed="false" disabled>Container split</button>
+    <header class="player-heading">
+      <a class="app-brand" href="./">TrailerView</a>
+      <h1 id="player-title">Synchronized camera playback</h1>
+    </header>
+    <section class="playback" aria-labelledby="player-title">
+      <div class="player-toolbar">
+        <div class="view-controls">
+          <div class="modes" role="group" aria-label="Camera view">
+            <button type="button" data-mode="raw" aria-pressed="true" disabled>Original fisheye</button>
+            <button type="button" data-mode="perspective" aria-pressed="false" disabled>Perspective</button>
+            <button type="button" data-mode="bev" aria-pressed="false" disabled>Ground BEV</button>
+            <button type="button" data-mode="fixed" aria-pressed="false" disabled>Fixed BEV preview</button>
+            <button type="button" data-mode="split" aria-pressed="false" disabled>Container split</button>
+          </div>
+          <div class="overlay-controls">
+            <label id="pin-control"><input id="pins" type="checkbox" checked disabled> Show keypoints</label>
+            <label id="prediction-control" hidden><input id="predictions" type="checkbox" disabled> Show predicted points</label>
+            <label id="latest-control"><input id="latest" type="checkbox" checked disabled> Skip late frames</label>
+          </div>
         </div>
-        <div class="overlay-controls">
-          <label id="pin-control"><input id="pins" type="checkbox" checked disabled> Show keypoints</label>
-          <label id="prediction-control" hidden><input id="predictions" type="checkbox" disabled> Show predicted points</label>
-          <label id="latest-control"><input id="latest" type="checkbox" checked disabled> Skip late frames</label>
+        <div class="transport-controls">
+          <div class="transport" role="group" aria-label="Playback controls">
+            <div class="transport-buttons">
+              <button id="previous" type="button" disabled aria-label="Previous frame" title="Previous frame"><span aria-hidden="true">‹</span></button>
+              <button id="play" type="button" disabled>Play</button>
+              <button id="next" type="button" disabled aria-label="Next frame" title="Next frame"><span aria-hidden="true">›</span></button>
+            </div>
+            <input id="timeline" type="range" min="0" max="0" value="0" aria-label="Frame" disabled>
+            <span id="position">Frame —</span>
+          </div>
+          <div class="player-readout">
+            <p id="status" role="status">Loading playback…</p>
+            <span id="timing"></span>
+            <a id="debug-link" href="#debug-panel" hidden>Timing debug</a>
+          </div>
         </div>
       </div>
-      <div id="transport" class="transport">
-        <div class="transport-buttons">
-          <button id="previous" type="button" disabled aria-label="Previous frame">Previous</button>
-          <button id="play" type="button" disabled>Play</button>
-          <button id="next" type="button" disabled aria-label="Next frame">Next</button>
-        </div>
-        <input id="timeline" type="range" min="0" max="0" value="0" aria-label="Frame" disabled>
-        <output id="position" for="timeline">Frame —</output>
-      </div>
-      <output id="timing" aria-label="Frame processing time"></output>
-      <a id="debug-link" href="#debug-panel" hidden>Timing debug</a>
-      <p id="status" role="status">Loading playback…</p>
       <div id="cameras" class="camera-grid" hidden>
         <section class="app-view">
           <h2 class="card-title"><span class="camera-title"><i class="camera1"></i>Camera 1</span><small id="camera1-file"></small></h2>
