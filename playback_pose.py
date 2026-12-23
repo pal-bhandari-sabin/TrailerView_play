@@ -46,6 +46,7 @@ def calibrated_pose(pair, mapping):
 
 @lru_cache(maxsize=16)
 def _fit_calibrated(serialized):
+    #  json.
     return calibrated_scenes(*json.loads(serialized))
 
 

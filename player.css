@@ -19,6 +19,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 syst
 }
 .player-heading .app-brand { text-transform: uppercase; color: var(--muted); font-size: 11px; }
 .player-heading h1 { margin: 0; font-size: clamp(17px, 2vw, 22px); line-height: 1.3; letter-spacing: -.02em; }
+#sequence-summary { color: var(--muted); font-size: 12px; }
 .playback { --player-gap: 10px; }
 .player-toolbar, .transport-buttons, .modes, .split-legend {
   display: flex;

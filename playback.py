@@ -38,6 +38,7 @@ BEV_SIZE_PX = 1500
 VIDEO_DIR = Path("DATA/raw_video_test")
 EXPORT = "DATA/container_pose_coco.json"
 DISPLAY_MODES = ("raw", "perspective", "bev", "split", "fixed")
+PERSPECTIVE_SIZE = (2560, 1440)
 
 
 def json_bytes(value):
@@ -143,12 +144,22 @@ class PlaybackSourceStore(PinPointStore):
         return {"filename": path.name, "source_path": name, "size_px": list(size), "sha256": checksum}, data
 
 
-def parse_camera(camera, count):
-    stem = VIDEO_DIR / f"{camera}_fisheye_1fps"
-    media = stem.with_suffix(".mp4").as_posix()
-    labels_file = stem.with_suffix(".json").as_posix()
-    media_path = relative_file(ROOT, media)
-    labels = json.loads(relative_file(ROOT, labels_file).read_bytes())
+def parse_camera(camera, count, dataset_path=None, dataset=None):
+    if dataset_path is None:
+        stem = VIDEO_DIR / f"{camera}_fisheye_1fps"
+        media_path = relative_file(ROOT, stem.with_suffix(".mp4").as_posix())
+        labels_file = relative_file(ROOT, stem.with_suffix(".json").as_posix())
+        labels = json.loads(labels_file.read_bytes())
+    else:
+        labels_file = dataset_path
+        media_path = relative_file(dataset_path.parent, dataset["info"]["videos"][camera])
+        images = [image for image in dataset["images"] if image["camera"] == camera]
+        image_ids = {image["id"] for image in images}
+        labels = {
+            "images": images,
+            "annotations": [label for label in dataset["annotations"] if label["image_id"] in image_ids],
+            "categories": dataset["categories"],
+        }
     category, = labels["categories"]
     require(category["keypoints"] == list(POINT_LABELS.values())
             and category["skeleton"] == [list(edge) for edge in ANNOTATION_EDGES],
@@ -185,7 +196,10 @@ class VideoReader:
         if index == self.last_index:
             return self.last_frame
         next_index, self.next_index = self.next_index, None
-        if index != next_index:
+        if next_index is not None and index == next_index + 1:
+            # Dropping one late pair should not rewind both H.264 decoders to a keyframe.
+            require(self.capture.grab(), f"{self.path.name}: missing frame {next_index}.")
+        elif index != next_index:
             require(self.capture.set(cv2.CAP_PROP_POS_FRAMES, index),
                     f"{self.path.name}: cannot seek to frame {index}.")
         ok, frame = self.capture.read()
@@ -239,6 +253,24 @@ def timed_png(frame):
     start = perf_counter()
     encoded = png_base64(frame)
     return encoded, (perf_counter() - start) * 1000
+
+
+def preview_images(frame, images, *, canvas_size=None):
+    """Keep annotation coordinates in the original canvas, independent of JPEG resolution."""
+    sizes = frame["canvas_sizes"] = {}
+    encoded = {}
+    for camera, pixels in images.items():
+        with span(f"Encode preview JPEG · camera {CAMERAS.index(camera) + 1}"):
+            width, height = pixels.shape[1::-1]
+            sizes[camera] = canvas_size or (width, height)
+            # Perspective already samples a smaller grid directly from the lens.
+            if canvas_size is None and max(width, height) > 1024:
+                scale = 1024 / max(width, height)
+                pixels = cv2.resize(pixels, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            ok, data = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 82])
+            require(ok, "Unable to encode preview frame.")
+            encoded[camera] = base64.b64encode(data).decode("ascii")
+    return encoded
 
 
 def geometry(files, store, pair):
@@ -369,7 +401,8 @@ def coverage_mask(context):
     return coverage["mask"]
 
 
-def render_split(player, contexts):
+def split_transform(contexts):
+    """Validate the ground footprints and return the mapping used by Container Split."""
     reference = contexts["camera1"]
     donor = contexts["camera2"]
     reference_quad = _ground_quad(reference["metric_footprint"])
@@ -380,7 +413,14 @@ def render_split(player, contexts):
         require(sign != 0, "Reference footprint lies on an alignment horizon.")
         side = reference["size_px"][0]
         normalise = context_normalisation(side)
-        transform = sign * (normalise @ inverse @ np.linalg.inv(normalise))
+        return sign * (normalise @ inverse @ np.linalg.inv(normalise))
+
+
+def render_split(player, contexts):
+    transform = split_transform(contexts)
+    reference = contexts["camera1"]
+    donor = contexts["camera2"]
+    side = reference["size_px"][0]
     donor_image = donor.get("image")
     if donor_image is None:
         with span("Decode split donor image and mask"):
@@ -541,12 +581,13 @@ def wide_perspective_maps(camera, reference, size):
     return mx, my
 
 
-def render_perspective(pixels, reference, camera, uv, visibility, inferred, cache):
+def render_perspective(pixels, reference, camera, uv, visibility, inferred, cache, *, preview=False):
     # Match the shared wide preview's focal length, including its adjustment
     # to keep the observed corners inside the 2560 x 1440 output.
-    width, height = size = (2560, 1440)
+    width, height = size = PERSPECTIVE_SIZE
     inverse_saved_K = np.linalg.inv(np.asarray(reference["K_rect"], float))
-    focal = width / (2 * math.tan(math.radians(80))) * math.sqrt(6 / BEV_EXTENT_M)
+    default_focal = width / (2 * math.tan(math.radians(80))) * math.sqrt(6 / BEV_EXTENT_M)
+    focal = default_focal
     observed = uv[visibility > 0]
     rays = observed @ inverse_saved_K.T
     frame_fraction = np.max(np.abs(rays[:, :2]) / [width / 2 - 2, height / 2 - 2], initial=0.)
@@ -554,22 +595,31 @@ def render_perspective(pixels, reference, camera, uv, visibility, inferred, cach
         focal = min(focal, 1 / frame_fraction)
     intrinsic = np.array([[focal, 0, width / 2], [0, focal, height / 2], [0, 0, 1.]])
     conversion = intrinsic @ inverse_saved_K
+    # Keep the full-resolution fit and overlay transform. Only change the sampling grid.
+    sample_size = size
+    if preview:
+        sample_size = (width // 2, height // 2)
+        intrinsic[:2] *= 0.5
     number = CAMERAS.index(camera) + 1
     raw_height, raw_width = pixels.shape[:2]
     key = json_bytes([*(reference.get(name) for name in ("K", "D", "xi", "R_rect")),
                       intrinsic.tolist(), pixels.shape[:2]])
-    entry = cache.get(camera)
+    # Keep the usual preview maps across short zoom changes. Bound memory to
+    # one normal and one adjusted preview grid plus one full grid per camera.
+    slot = (camera, preview, preview and focal != default_focal)
+    entry = cache.get(slot)
     if entry is None or entry[0] != key:
         with span(f"Build wide perspective maps · camera {number}"):
-            wide_reference = {**reference, "K_rect": intrinsic.tolist(), "output_size": size}
-            mx, my = wide_perspective_maps(camera, wide_reference, size)
+            wide_reference = {**reference, "K_rect": intrinsic.tolist(), "output_size": sample_size}
+            mx, my = wide_perspective_maps(camera, wide_reference, sample_size)
             invalid = ~(np.isfinite(mx) & np.isfinite(my) & (mx >= 0) & (mx <= raw_width - 1)
                         & (my >= 0) & (my <= raw_height - 1))
-            entry = cache[camera] = key, mx, my, invalid
-    _, mx, my, invalid = entry
+            # OpenCV's constant black border can handle these on every remap.
+            mx[invalid] = my[invalid] = -1
+            entry = cache[slot] = key, mx, my
+    _, mx, my = entry
     image = measure(f"Remap wide perspective · camera {number}", cv2.remap,
                     pixels, mx, my, cv2.INTER_LINEAR)
-    image[invalid] = 0
     wide_uv = uv @ conversion.T
     keypoints = pack_keypoints(wide_uv[:, :2] / wide_uv[:, 2:3], visibility, size)
     predictions = predicted_keypoints(inferred, visibility, size, conversion)
@@ -596,12 +646,20 @@ class VideoStore(PinPointStore):
 
 
 class Playback:
-    def __init__(self):
+    def __init__(self, dataset_path=None):
         self.sources = SourceFiles()
         self.store = PlaybackSourceStore(self.sources)
-        self.pairs = json.loads(relative_file(ROOT, EXPORT).read_bytes())["pairs"]
+        if dataset_path is not None:
+            dataset_path = Path(dataset_path).expanduser().resolve()
+        export_path = dataset_path if dataset_path is not None else relative_file(ROOT, EXPORT)
+        dataset = json.loads(export_path.read_bytes())
+        self.export_info = dataset.get("info", {})
+        self.categories = dataset.get("categories")
+        self.pairs = dataset["pairs"]
         require(bool(self.pairs), "The Pin Point export contains no frame pairs.")
-        self.cameras = {c: parse_camera(c, len(self.pairs)) for c in CAMERAS}
+        self.cameras = {
+            camera: parse_camera(camera, len(self.pairs), dataset_path, dataset) for camera in CAMERAS
+        }
         self.readers = {}
         with ExitStack() as stack:
             rates = []
@@ -663,7 +721,7 @@ class Playback:
                 f"{camera} frame {index}: invalid COCO keypoints.")
         return raw
 
-    def frame(self, index, mode, *, record=False):
+    def frame(self, index, mode, *, record=False, preview=False, predictions=False):
         require(0 <= index < len(self.pairs), "Frame index is outside the video.")
         require(mode in DISPLAY_MODES, "Unknown playback view.")
         require(not record or mode != "fixed", "Fixed BEV preview does not record.")
@@ -675,7 +733,9 @@ class Playback:
             if trace is not None:
                 trace.add("Wait for playback lock", (start - queued) * 1000)
             with profile_functions():
-                frame = self.render_frame(index, views)
+                # Recordings and alpha-composited split layers always use the full renderer.
+                frame = self.render_frame(index, views, preview=preview and not record and mode != "split",
+                                          predictions=predictions)
             frame["processing_ms"] = (perf_counter() - start) * 1000
             return frame
 
@@ -687,8 +747,8 @@ class Playback:
                      if tuple(views) != ("raw",) else None)
         return observations, saved
 
-    def display_payload(self, index, mode, *, record=False):
-        frame = self.frame(index, mode, record=record)
+    def display_payload(self, index, mode, *, record=False, preview=False, predictions=False):
+        frame = self.frame(index, mode, record=record, preview=preview, predictions=predictions)
         return measure("Serialize response JSON", json_bytes, frame)
 
     def encode_camera_pngs(self, images, stage):
@@ -712,7 +772,7 @@ class Playback:
                 encoded[label] = png
             return encoded
 
-    def render_frame(self, index, views):
+    def render_frame(self, index, views, *, preview=False, predictions=False):
         observations, saved = self.verified_inputs(index, views)
         export = self.pairs[index]
         frame = {"index": index, "pair_id": export["pair_id"], "pair_name": export["name"],
@@ -726,28 +786,41 @@ class Playback:
             }
         if "raw" in views:
             originals = {camera: data[0] for camera, data in observations.items()}
-            frame["views"]["raw"] = self.encode_camera_pngs(originals, "Encode fisheye PNG")
+            frame["views"]["raw"] = (preview_images(frame, originals) if preview else
+                                     self.encode_camera_pngs(originals, "Encode fisheye PNG"))
         if tuple(views) == ("raw",):
             return frame
 
         if "fixed" in views:
-            frame["views"]["fixed"] = self.render_fixed_bev(observations, saved["result"])
+            images = self.render_fixed_bev(observations, saved["result"])
+            frame["views"]["fixed"] = (preview_images(frame, images) if preview else
+                                       self.encode_camera_pngs(images, "Encode fixed BEV PNG"))
             return frame
 
         pair, coordinates = measure("Project annotations", self.project_annotations, index,
                                     {c: data[3] for c, data in observations.items()})
-        # Container pose fitting. The shared metric fit can use the rectified
-        # observations directly. Keep the independent fits for fallback views.
         mapping = saved["result"]
         ground = "bev" in views or "split" in views
-        scenes = None
-        if not ground or uses_direct_ground_bev(observations, mapping):
-            scenes = calibrated_pose(pair, mapping)
+        direct = not ground or uses_direct_ground_bev(observations, mapping)
+        # Measured points project directly. Only predicted points, split alignment
+        # and the shared fallback need a fitted cuboid during preview.
+        scenes = {}
+        reconstruction = None
+        if not preview or predictions or not direct:
+            scenes, reconstruction = self.fit_pose(pair, mapping, direct)
+        self.render_views(frame, observations, pair, coordinates, saved, reconstruction,
+                          scenes=scenes, preview=preview)
+        return frame
+
+    @staticmethod
+    def fit_pose(pair, mapping, direct):
+        # Container pose fitting. The shared metric fit can use the rectified
+        # observations directly. Keep the independent fits for fallback views.
+        scenes = calibrated_pose(pair, mapping) if direct else None
         reconstruction = None
         if not scenes or any(not scenes.get(camera) for camera in CAMERAS):
             reconstruction = measure("Fit container pose", pose_reconstruction, pair)
-        self.render_views(frame, observations, pair, coordinates, saved, reconstruction, scenes=scenes)
-        return frame
+        return scenes, reconstruction
 
     @staticmethod
     def fixed_projection(camera, number, info, mapping):
@@ -801,7 +874,7 @@ class Playback:
             maps = measure(f"Get fixed BEV maps · camera {number}", self.fixed_map, camera, number, info, mapping)
             images[camera] = measure(f"Remap fixed BEV · camera {number}",
                                      self.remap_fixed_camera, camera, pixels, maps)
-        return self.encode_camera_pngs(images, "Encode fixed BEV PNG")
+        return images
 
     def prepare_fixed_bev(self):
         first = self.pairs[0]
@@ -846,7 +919,8 @@ class Playback:
 
         return pair, coordinates
 
-    def render_views(self, frame, observations, pair, coordinates, saved, reconstruction, *, scenes=None):
+    def render_views(self, frame, observations, pair, coordinates, saved, reconstruction, *,
+                     scenes=None, preview=False):
         views = frame["views"]
         if "perspective" in views:
             mapping = saved["result"]
@@ -858,28 +932,37 @@ class Playback:
             predicted = frame["predicted_keypoints"]["perspective"] = {}
             for camera, (pixels, info, _, _) in observations.items():
                 uv, visibility = coordinates[camera]
-                anchored = scenes.get(camera) or reconstruction["cameras"][camera]["anchored"]
+                anchored = scenes.get(camera)
+                if not anchored and reconstruction is not None:
+                    anchored = reconstruction["cameras"][camera]["anchored"]
                 number = CAMERAS.index(camera) + 1
                 images[camera], projected[camera], predicted[camera] = measure(
                     f"Render wide perspective · camera {number}", render_perspective,
-                    pixels, info["fisheye_reference"], camera, uv, visibility, anchored["points"], self.wide_maps,
+                    pixels, info["fisheye_reference"], camera, uv, visibility,
+                    anchored["points"] if anchored else [], self.wide_maps, preview=preview,
                 )
-            frame["views"]["perspective"] = self.encode_camera_pngs(images, "Encode wide perspective PNG")
+            frame["views"]["perspective"] = (
+                preview_images(frame, images, canvas_size=PERSPECTIVE_SIZE) if preview else
+                self.encode_camera_pngs(images, "Encode wide perspective PNG"))
         if "bev" in views or "split" in views:
             bev = measure("Render ground BEV", render_bev, self, observations, pair, saved, reconstruction, scenes)
         if "bev" in views:
             images = frame["views"]["bev"]
             projected = frame["projected_keypoints"]["bev"] = {}
             predicted = frame["predicted_keypoints"]["bev"] = {}
-            pending = {camera: context["image"] for camera, context in bev.items() if "png_base64" not in context}
-            if pending:
-                encoded = self.encode_camera_pngs(pending, "Encode ground BEV PNG")
-                for camera, png in encoded.items():
-                    bev[camera]["png_base64"] = png
+            if preview:
+                pixels = {camera: context["image"] if "image" in context else _decode_png(context["png_base64"])
+                          for camera, context in bev.items()}
+                images.update(preview_images(frame, pixels))
+            else:
+                pending = {camera: context["image"] for camera, context in bev.items() if "png_base64" not in context}
+                if pending:
+                    for camera, png in self.encode_camera_pngs(pending, "Encode ground BEV PNG").items():
+                        bev[camera]["png_base64"] = png
+                images.update({camera: context["png_base64"] for camera, context in bev.items()})
             for camera, context in bev.items():
                 uv, visibility = coordinates[camera]
                 number = CAMERAS.index(camera) + 1
-                images[camera] = context["png_base64"]
                 projected[camera] = measure(f"Project ground BEV keypoints · camera {number}",
                                             bev_keypoints, context, uv, visibility)
                 predicted[camera] = predicted_keypoints(context["points"], visibility, context["size_px"])

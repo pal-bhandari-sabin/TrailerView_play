@@ -2,7 +2,26 @@
 
 TrailerView Play reads two synchronized MP4s and their COCO JSON files. Synchronized camera playback offers Original fisheye, Perspective, Ground BEV, Fixed BEV preview, and Container split.
 
-## 最適化の進捗
+## 2 fps の再生
+
+`python3 run.py` を実行し、表示された URL を開いて **Play** を押します。既定では **Skip late frames** と **Lossless PNG** はオフです。2 fps では 1 組あたり 500 ms が目安です。**Ready** は転送・画像のデコードも含めた時間です。初回は動画の読み込みや変換マップの作成に時間がかかる場合があります。
+
+魚眼・透視投影・地面俯瞰・固定俯瞰は縮小 JPEG でプレビューし、元の座標系でキーポイントを重ねます。原寸で確認するには **Lossless PNG** をオンにします。録画用の入力画像とコンテナ分割には従来どおり原寸 PNG を使用します。**Skip late frames** をオンにしても、1 回に飛ばすのは最大 1 組です。
+
+## 提出用のフレーム選別
+
+元のデータを残したまま、新しいフォルダーに提出用データを作成します。SciPy と `libx264rgb` に対応した FFmpeg が必要です。
+
+```sh
+python3 run.py --prepare-submission output/filtered
+python3 run.py --dataset output/filtered/keypoints.json
+```
+
+各カメラに 4 点以上のラベルがあり、両カメラの同時推定または各カメラの個別推定が成功し、地面上の四隅でコンテナ分割が可能なペアを採用します。映像や校正データの整合性に問題がある場合は処理を停止します。
+
+出力はロスレス MP4 2 本、`keypoints.json`、`selection.csv` です。CSV には元の番号と出力番号（いずれも 0 始まり）、除外理由を記録します。両カメラから同じペアを除外し、フレームレートを保ったまま間隔を詰めるため、再生時間は短くなります。録画する場合は 2 番目のコマンドに `--save` を追加します。通常の `python3 run.py` は従来どおり元のデータを開きます。
+
+## 1 fps での従来の計測
 
 **1 fps では、同期したカメラ 2 台のフレーム 1 組を 1,000 ms 以内で処理する必要があります。** 次の比較は、同梱データの 5 組を各表示モードごとに新しい Python プロセスで測定した結果です。初回のマップ作成などの起動負荷を分けて確認できるよう、中央値はフレーム 1〜4 で計算しています。
 
@@ -30,13 +49,13 @@ xychart-beta horizontal
 
 | 処理・検索キーワード | 最適化前 → 後 | 参照先と読みどころ |
 | --- | ---: | --- |
-| 保存済みジオメトリ検証 — `Saved geometry validation` | 141 → 30 ms | [`geometry`](playback.py#L244): データの整合性とホモグラフィの検証。呼び出し元は [`Playback.verified_inputs`](playback.py#L682)。 |
-| レイ行列乗算 — `Ray matrix multiply loop` | タイル最大 3.5 ms（最適化後） | [`fixed_bev_maps`](playback.py#L410): 俯瞰変換マップをタイル単位で構築し、[`cv2.transform`](playback.py#L447) でレイを変換。 |
-| PNG エンコード — `PNG encoding` | 118 → 60 ms（2 画像の並列処理時間） | [`encode_png`](playback.py#L226)、[`Playback.encode_png_batch`](playback.py#L700): 可逆圧縮と 2 画像のエンコード。 |
-| 両カメラのリマップ — `Remapping both cameras` | 30 → 15 ms（2 カメラ合計） | [`Playback.render_fixed_bev`](playback.py#L795) から [`Playback.remap_fixed_camera`](playback.py#L786) を呼び、カバー範囲だけを変換。 |
-| 地面 BEV 描画 — `BEV rendering` | 5,258 → 18 ms（再利用時） | [`render_bev`](playback.py#L302): 固定 BEV のマップを再利用し、地面俯瞰を描画。対象外の入力は [`render_shared_bev`](playback.py#L272) に進みます。 |
-| コンテナ姿勢フィッティング — `Container pose fitting` | 約 597 → 約 280 ms | [`Playback.render_frame`](playback.py#L715) が [`calibrated_pose`](playback_pose.py#L25) を呼び、条件により [`pose_reconstruction`](playback_pose.py#L14) にフォールバック。前後でフィッティング経路が変わるため参考比較です。 |
-| マップ構築 — `Map construction` | 6,986 → 547 ms（両カメラの初回合計） | [`Playback.fixed_map`](playback.py#L772) はキャッシュを確認し、未登録または変換条件の変更時に [`fixed_bev_maps`](playback.py#L410) を実行。 |
+| 保存済みジオメトリ検証 — `Saved geometry validation` | 141 → 30 ms | [`geometry`](playback.py#L276): データの整合性とホモグラフィの検証。呼び出し元は [`Playback.verified_inputs`](playback.py#L732)。 |
+| レイ行列乗算 — `Ray matrix multiply loop` | タイル最大 3.5 ms（最適化後） | [`fixed_bev_maps`](playback.py#L442): 俯瞰変換マップをタイル単位で構築し、[`cv2.transform`](playback.py#L482) でレイを変換。 |
+| PNG エンコード — `PNG encoding` | 118 → 60 ms（2 画像の並列処理時間） | [`encode_png`](playback.py#L240)、[`Playback.encode_png_batch`](playback.py#L750): 可逆圧縮と 2 画像のエンコード。 |
+| 両カメラのリマップ — `Remapping both cameras` | 30 → 15 ms（2 カメラ合計） | [`Playback.render_fixed_bev`](playback.py#L852) から [`Playback.remap_fixed_camera`](playback.py#L843) を呼び、カバー範囲だけを変換。 |
+| 地面 BEV 描画 — `BEV rendering` | 5,258 → 18 ms（再利用時） | [`render_bev`](playback.py#L334): 固定 BEV のマップを再利用し、地面俯瞰を描画。対象外の入力は [`render_shared_bev`](playback.py#L304) に進みます。 |
+| コンテナ姿勢フィッティング — `Container pose fitting` | 約 597 → 約 280 ms | [`Playback.render_frame`](playback.py#L765) が [`calibrated_pose`](playback_pose.py#L25) を呼び、条件により [`pose_reconstruction`](playback_pose.py#L14) にフォールバック。前後でフィッティング経路が変わるため参考比較です。 |
+| マップ構築 — `Map construction` | 6,986 → 547 ms（両カメラの初回合計） | [`Playback.fixed_map`](playback.py#L829) はキャッシュを確認し、未登録または変換条件の変更時に [`fixed_bev_maps`](playback.py#L442) を実行。 |
 
 上記の「最適化前 → 後」はステージ計測の代表値です。レイ乗算は新しい計測での最も遅いタイル時間、姿勢フィットは計算経路が変更されているため、単純な同条件比較にはなりません。ウォーム時のステージ中央値や初回処理はキャッシュ状態で変わります。全ステージ名と計測手順は [英語版の性能ガイド](readme_en.md#current-playback-measurements) を参照してください。
 
@@ -50,7 +69,7 @@ python3 run.py --debug
 
 ## 処理の流れと全参照先
 
-リクエストは [`PlaybackHandler.do_GET`](run.py#L65) から [`Playback.display_payload`](playback.py#L690)、[`Playback.frame`](playback.py#L666)、[`Playback.render_frame`](playback.py#L715) へ進みます。フレーム検証、ビュー別処理、PNG 出力、JSON 応答生成を順に追えます。
+リクエストは [`PlaybackHandler.do_GET`](run.py#L66) から [`Playback.display_payload`](playback.py#L740)、[`Playback.frame`](playback.py#L714)、[`Playback.render_frame`](playback.py#L765) へ進みます。フレーム検証、ビュー別処理、JPEG または PNG 出力、JSON 応答生成を順に追えます。
 
 ```text
 HTTP frame request
@@ -59,7 +78,7 @@ HTTP frame request
     → Raw: encode original frames
     → Fixed BEV: fixed_map → remap_fixed_camera → encode
     → Perspective / Ground BEV / Container Split
-      → project_annotations → calibrated_pose → render_views
+      → project_annotations → optional pose fit → render_views
       → Ground BEV render_bev → optional Container Split render_split
   → serialize response JSON
 ```
@@ -76,7 +95,7 @@ Keep `TrailerView_play/` and `TrailerView_zero_to_one/` as sibling folders. The 
 python3 run.py
 ```
 
-Open the localhost URL printed in the terminal. Run `python3 run.py --check` to verify both videos, their label files, and the assigned geometry. A fresh run reads edits to JSON files.
+Open the localhost URL printed in the terminal. The launcher uses `DATA/raw_video_test/keypoints_2fps.json` when present. Use `python3 run.py --bundled-1fps` for the original recording or `python3 run.py --dataset path/to/keypoints.json` to load another camera pair. Add `--check` to verify the selected videos, labels, and geometry.
 
 Click a view to preview the current frame pair, or press **Play** to start playback. You can pause, step, or scrub to a specific frame. In preview mode, playback continues when you switch views. The timing readout shows server processing time and the time from requesting the pair until its images are decoded in the browser.
 
@@ -84,14 +103,16 @@ Click a view to preview the current frame pair, or press **Play** to start playb
 
 Select **Fixed BEV preview** and press **Play**. It shows both cameras using the saved ground mapping. Each pair is read and warped on demand. The first pair builds the projection maps, which are reused while the calibration and ground mapping stay the same. This view needs no container pose or seam.
 
-**Skip late frames** keeps playback near the video clock when processing falls behind. Turn it off to see every pair. Recording always uses sequential playback.
+Leave **Skip late frames** off to see every pair in order. At 2 fps the browser requests the next pair while displaying the current one for about 500 ms. If a pair takes longer, the player waits. When enabled, **Skip late frames** skips at most one pair per step to catch up. Recording always uses sequential playback.
+
+Leave **Lossless PNG** off for faster playback. Select it to inspect full-resolution pixels. **Show predicted points** adds a pose fit in Perspective and Ground BEV. Keep it off when you only need measured points. Container split and recording always use full-resolution PNG layers.
 
 ### Native Fixed BEV replay and timing
 
 Run the two commands separately from this directory to measure the same two-camera Fixed BEV at 30 pairs per second. Omit `--fps 30` to replay at the original video speed.
 
 ```sh
-python3 run.py --native --fps 30
+python3 run.py --bundled-1fps --native --fps 30
 
 cmake -S cpp -B /tmp/trailerview-bev -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/trailerview-bev
@@ -138,4 +159,4 @@ Browser playback and `--check` verify each decoded frame against the SHA-256-ver
 - `playback.py` → `render_perspective` reuses the source GUI's wide Mei rectification. It projects the measured and fitted corners into the view. The separate **Show predicted points** option uses yellow prime labels such as `3′` in Perspective and Ground BEV.
 - `playback.py` → `render_bev` and `render_split` reuse the saved homography and source BEV renderers. Full-frame BEV uses a 1500 × 1500 raster and a 6 m setting for the central metric region. Container Split shows the ground footprint and seam over the aligned camera imagery.
 - `run.py` serves relative paths and the local `/api/frame/<index>/<view>` endpoint. `player.js` decodes the response and draws both cameras on a shared timeline.
-- Browser display responses contain the lossless rendered frames, masks, and overlay data. With `--save`, the browser explicitly sends the rendered canvases to `recording.py` for MP4 encoding.
+- The browser requests `?preview=1` for JPEG previews, with `&predictions=1` when fitted corners are visible. The plain endpoint still returns PNG. With `--save`, the browser sends the full-size rendered canvases to `recording.py` for MP4 encoding.

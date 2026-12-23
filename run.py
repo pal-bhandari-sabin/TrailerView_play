@@ -18,6 +18,7 @@ from frame_debug import DebugCapture
 
 ROOT = Path(__file__).resolve().parent
 SOURCE = (ROOT.parent / "TrailerView_zero_to_one").resolve()
+DEFAULT_DATASET = ROOT / "DATA" / "raw_video_test" / "keypoints_2fps.json"
 STATIC = {"index.html", "player.css", "player.js", "debug_panel.js"}
 SHARED = {
     "/app-shell.css": ("tools/app_shell.css", "text/css; charset=utf-8"),
@@ -82,13 +83,17 @@ class PlaybackHandler(SimpleHTTPRequestHandler):
             try:
                 index, mode = path.removeprefix("/api/frame/").split("/")
                 index = int(index)
-                record = self.recording is not None and url.query == "record=1"
+                query = parse_qs(url.query)
+                record = self.recording is not None and query.get("record") == ["1"]
+                render = partial(self.playback.display_payload, index, mode, record=record,
+                                 preview=query.get("preview") == ["1"],
+                                 predictions=query.get("predictions") == ["1"])
                 if self.debug is not None:
                     with self.debug.sample(index, mode, record=record) as trace:
                         with trace.span("Server frame total"):
-                            payload = self.playback.display_payload(index, mode, record=record)
+                            payload = render()
                 else:
-                    payload = self.playback.display_payload(index, mode, record=record)
+                    payload = render()
                 self.reply(200, payload)
             except (ValueError, OSError, KeyError, TypeError, IndexError, cv2.error) as exc:
                 self.json_reply(422, {"error": str(exc)})
@@ -134,10 +139,14 @@ class PlaybackHandler(SimpleHTTPRequestHandler):
         return super().send_head()
 
 
-def load_playback():
+def load_playback(dataset=None, *, require_pose=False):
     global cv2
     try:
         import cv2
+        if require_pose:
+            # Both pose solvers handle missing SciPy as an unavailable fit.
+            # Select the project environment before classifying any frames.
+            import scipy.optimize
         from playback import Playback
     except ModuleNotFoundError as exc:
         options = [ROOT / ".venv", SOURCE / ".venv", Path.home() / ".venv_custom_env_only"]
@@ -148,14 +157,21 @@ def load_playback():
                     environment = {**os.environ, "TRAILERVIEW_PLAYER_REEXEC": "1"}
                     os.execve(str(program), [str(program), "-B", str(ROOT / "run.py"), *sys.argv[1:]], environment)
         raise ValueError(f"Missing {exc.name}. Run with the source project’s Python environment.") from exc
-    return Playback()
+    return Playback(dataset)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=1111,
                         help="Local port to bind (default: %(default)s). Use 0 to pick a free port.")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--dataset", type=Path,
+                        help="Combined COCO JSON with adjacent camera videos (default: keypoints_2fps.json if present).")
+    inputs.add_argument("--bundled-1fps", action="store_true",
+                        help="Use the original bundled 1 fps camera pair.")
     actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--prepare-submission", type=Path, metavar="DIR",
+                         help="Write a new synchronized dataset containing pairs suitable for Container Split.")
     actions.add_argument("--check", action="store_true", help="Verify the video frames, labels, and geometry, then exit.")
     actions.add_argument("--save", action="store_true", help="Save played frames as three MP4s under output/.")
     actions.add_argument("--native", action="store_true", help="Replay Fixed BEV directly through OpenCV and print timings.")
@@ -176,14 +192,22 @@ def main():
         parser.error("--threads must be a positive OpenCV worker count")
     if not args.debug and (args.slow_ms is not None or args.debug_log is not None or args.debug_functions):
         parser.error("--slow-ms, --debug-log, and --debug-functions require --debug")
-    if args.debug and args.check:
+    if args.debug and (args.check or args.prepare_submission):
         parser.error("--debug requires browser playback or --native")
     threshold = args.slow_ms if args.slow_ms is not None else 30
     if not math.isfinite(threshold) or threshold <= 0:
         parser.error("--slow-ms must be a finite positive number")
     playback = recording = debug = None
     try:
-        playback = load_playback()
+        dataset = args.dataset
+        if dataset is None and not args.bundled_1fps and DEFAULT_DATASET.is_file():
+            dataset = DEFAULT_DATASET
+        playback = load_playback(dataset, require_pose=not (args.native or args.check))
+        if args.prepare_submission:
+            from submission import prepare_submission
+
+            prepare_submission(playback, args.prepare_submission.expanduser())
+            return 0
         if args.check:
             playback.check()
             print(f"Verified {len(playback.pairs)} video frame pairs, COCO labels, and saved geometry.")
@@ -215,6 +239,7 @@ def main():
                             "Use --port 0 to select a free port.\n")
             raise
         with server:
+            print(f"Loaded {len(playback.pairs)} synchronized frame pairs at {playback.fps:g} fps.")
             print(f"Open http://127.0.0.1:{server.server_port}/ for TrailerView Play.", flush=True)
             if recording:
                 print("Recording enabled. Let playback finish or press Ctrl+C to finalize the videos.", flush=True)

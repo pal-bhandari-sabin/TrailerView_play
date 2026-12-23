@@ -20,15 +20,22 @@ function syncModeControls(currentMode) {
   modes.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.mode === currentMode)));
   byId('pin-control').hidden = currentMode === 'split' || currentMode === 'fixed';
   byId('prediction-control').hidden = currentMode !== 'perspective' && currentMode !== 'bev';
+  byId('lossless-control').hidden = manifest.save || currentMode === 'split';
 }
 
+function frameQuery(view, record) {
+  if (record) return '?record=1';
+  if (manifest.save || view === 'split' || byId('lossless').checked) return '';
+  const predictions = (view === 'perspective' || view === 'bev') && byId('predictions').checked;
+  return predictions ? '?preview=1&predictions=1' : '?preview=1';
+}
 
 function decodeView(frame, view) {
   const data = frame.views[view];
   const layers = view === 'split' ? [data.reference, data.reference_mask, data.donor] : cameras.map(camera => data[camera]);
   return Promise.all(layers.map(async layer => {
     const image = new Image();
-    image.src = 'data:image/png;base64,' + layer;
+    image.src = (frame.canvas_sizes ? 'data:image/jpeg;base64,' : 'data:image/png;base64,') + layer;
     await image.decode();
     return image;
   }));
@@ -36,14 +43,14 @@ function decodeView(frame, view) {
 
 function loadFrame(frameIndex, view, record) {
   const version = playbackVersion;
+  const query = frameQuery(view, record);
   if (requestedFrame?.version === version && requestedFrame.frameIndex === frameIndex &&
-      requestedFrame.view === view && requestedFrame.record === record) {
+      requestedFrame.view === view && requestedFrame.query === query) {
     return requestedFrame.operation;
   }
   const operation = loading.then(async () => {
     if (version !== playbackVersion) return null;
     const start = performance.now();
-    const query = record ? '?record=1' : '';
     const response = await fetch('api/frame/' + frameIndex + '/' + view + query, { cache: 'no-store' });
     if (version !== playbackVersion) {
       await response.body?.cancel();
@@ -53,10 +60,10 @@ function loadFrame(frameIndex, view, record) {
     if (version !== playbackVersion) return null;
     if (!response.ok) throw new Error(frame.error || 'Could not process the video frame.');
     const images = await decodeView(frame, view);
-    return {frame, images, view, record, readyMs: performance.now() - start};
+    return {frame, images, view, query, readyMs: performance.now() - start};
   });
   // Keep one in-flight request and skip queued work superseded by a seek or view change.
-  const request = {version, frameIndex, view, record, operation};
+  const request = {version, frameIndex, view, query, operation};
   requestedFrame = request;
   loading = operation.catch(() => {}).then(() => {
     if (requestedFrame === request) requestedFrame = undefined;
@@ -64,10 +71,9 @@ function loadFrame(frameIndex, view, record) {
   return operation;
 }
 
-function drawCamera(canvas, image, camera, points, predictions) {
-  canvas.width = image.naturalWidth;
-  canvas.height = image.naturalHeight;
-  canvas.getContext('2d').drawImage(image, 0, 0);
+function drawCamera(canvas, image, camera, points, predictions, size) {
+  [canvas.width, canvas.height] = size || [image.naturalWidth, image.naturalHeight];
+  canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
   if (points || predictions) drawKeypoints(canvas, camera, points, predictions);
 }
 
@@ -120,7 +126,8 @@ function drawKeypoints(canvas, camera, points = [], predictions = []) {
 function drawCameraView(canvas, frame, view, image, camera, showPins, showPredictions) {
   const points = view === 'raw' ? frame.annotations[camera].keypoints : frame.projected_keypoints[view]?.[camera];
   const predictions = frame.predicted_keypoints?.[view]?.[camera];
-  drawCamera(canvas, image, camera, showPins ? points : undefined, showPredictions ? predictions : undefined);
+  drawCamera(canvas, image, camera, showPins ? points : undefined, showPredictions ? predictions : undefined,
+             frame.canvas_sizes?.[camera]);
 }
 
 function drawSplit(canvas, frame, images) {
@@ -261,7 +268,8 @@ async function showFrame(pending) {
   const record = manifest.save && playing;
   try {
     let result = shown;
-    if (result?.frame.index !== frameIndex || result?.view !== currentMode || (record && !result.record)) {
+    if (result?.frame.index !== frameIndex || result?.view !== currentMode ||
+        result.query !== frameQuery(currentMode, record)) {
       showStatus(`Loading ${viewName(currentMode)} · Frame ${frameIndex}…`);
       if (pending) {
         const next = await pending;
@@ -316,48 +324,31 @@ async function showFrame(pending) {
   }
 }
 
-function scheduleAdvance() {
-  // Process at most one upcoming pair while the current pair is displayed.
-  const next = index + 1;
-  const pending = next < manifest.frames
-    ? loadFrame(next, mode, manifest.save).then(value => ({value}), error => ({error}))
-    : null;
-  timer = setTimeout(async () => {
-    if (!playing) return;
-    if (!pending) {
-      stop();
-      return;
-    }
-    index = next;
-    if (await showFrame(pending) && playing) scheduleAdvance();
-  }, 1000 / manifest.fps);
-}
-
-function scheduleLatest(startIndex, startTime) {
+function scheduleAdvance(displayTime = performance.now()) {
   const period = 1000 / manifest.fps;
   const last = manifest.frames - 1;
   if (index === last) {
     timer = setTimeout(stop, period);
     return;
   }
-  // Fetch during the current frame's display interval. If processing fell
-  // behind, resume at the source time and keep only one request in flight.
-  const current = startIndex + Math.floor((performance.now() - startTime) / period);
-  const next = Math.min(last, Math.max(index + 1, current));
-  const due = startTime + (next - startIndex) * period;
-  const pending = loadFrame(next, mode, false).then(value => ({value}), error => ({error}));
+  // Anchor deadlines to the source cadence so drawing time doesn't accumulate.
+  // Rebase after a stall to avoid a burst or a jump to the end of the clip.
+  const now = performance.now();
+  const skip = !manifest.save && byId('latest').checked && now - displayTime >= period;
+  const next = Math.min(last, index + (skip ? 2 : 1));
+  const due = Math.max(displayTime + (next - index) * period, now + period / 2);
+  const pending = loadFrame(next, mode, manifest.save).then(value => ({value}), error => ({error}));
   timer = setTimeout(async () => {
     if (!playing) return;
     index = next;
-    if (await showFrame(pending) && playing) scheduleLatest(startIndex, startTime);
+    if (await showFrame(pending) && playing) scheduleAdvance(due);
   }, Math.max(0, due - performance.now()));
 }
 
 async function showAndContinue() {
   const version = playbackVersion;
   if (await showFrame() && playing && version === playbackVersion) {
-    if (byId('latest').checked && !manifest.save) scheduleLatest(index, performance.now());
-    else scheduleAdvance();
+    scheduleAdvance();
   }
 }
 
@@ -402,6 +393,7 @@ async function initialize() {
   const response = await fetch('api/sequence', { cache: 'no-store' });
   if (!response.ok) throw new Error('Could not read the playback inputs. Check the launcher.');
   manifest = await response.json();
+  byId('sequence-summary').textContent = `${manifest.fps} fps · ${manifest.frames} synchronized pairs`;
   if (manifest.debug) initializeFrameDebug(manifest.debug, manifest.fps);
   if (manifest.save) recordingClient = crypto.randomUUID();
   byId('timeline').max = manifest.frames - 1;
@@ -409,6 +401,8 @@ async function initialize() {
   byId('next').disabled = manifest.frames < 2;
   byId('play').disabled = byId('timeline').disabled = byId('pins').disabled = false;
   byId('predictions').disabled = false;
+  byId('lossless-control').hidden = manifest.save;
+  byId('lossless').disabled = manifest.save;
   byId('latest-control').hidden = manifest.save;
   byId('latest').disabled = manifest.save;
   modes.forEach(button => {
@@ -424,8 +418,17 @@ async function initialize() {
   byId('next').addEventListener('click', () => seek(index + 1));
   byId('timeline').addEventListener('input', event => seek(Number(event.target.value)));
   byId('pins').addEventListener('change', () => { if (shown?.view === mode && shown.frame.index === index) seek(index); });
-  byId('predictions').addEventListener('change', () => { if (shown?.view === mode && shown.frame.index === index) seek(index); });
-  byId('latest').addEventListener('change', () => { if (playing) seek(index); });
+  for (const id of ['predictions', 'lossless']) {
+    byId(id).addEventListener('change', () => {
+      if (manifest.save) {
+        if (shown?.view === mode && shown.frame.index === index) seek(index);
+        return;
+      }
+      cancelAdvance();
+      if (shown?.view === mode) index = shown.frame.index;
+      void showAndContinue();
+    });
+  }
 }
 
 initialize().catch(error => showStatus(error.message, true));

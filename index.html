@@ -15,6 +15,7 @@
     <header class="player-heading">
       <a class="app-brand" href="./">TrailerView</a>
       <h1 id="player-title">Synchronized camera playback</h1>
+      <span id="sequence-summary"></span>
     </header>
     <section class="playback" aria-labelledby="player-title">
       <div class="player-toolbar">
@@ -29,7 +30,8 @@
           <div class="overlay-controls">
             <label id="pin-control"><input id="pins" type="checkbox" checked disabled> Show keypoints</label>
             <label id="prediction-control" hidden><input id="predictions" type="checkbox" disabled> Show predicted points</label>
-            <label id="latest-control"><input id="latest" type="checkbox" checked disabled> Skip late frames</label>
+            <label id="lossless-control" title="Full resolution for inspection. Playback can be slower."><input id="lossless" type="checkbox" disabled> Lossless PNG</label>
+            <label id="latest-control" title="Skip at most one pair at a time when behind schedule."><input id="latest" type="checkbox" disabled> Skip late frames</label>
           </div>
         </div>
         <div class="transport-controls">
